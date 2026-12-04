@@ -5489,3 +5489,203 @@ class TestPairingWorkflow:
             )
             assert result2.exit_code == 0, result2.output
             assert json.loads(result2.output)["event"] == "device_announce"
+
+
+# ── mesh topology (v0.17.0) ──────────────────────────────────────────────────
+
+
+_TOPOLOGY_MAP = {
+    "status": "ok",
+    "data": {
+        "nodes": [
+            {
+                "name": "0x00124b0000coord",
+                "type": "Coordinator",
+                "depth": 0,
+                "neighbors": [{"name": "hall_bulb", "linkquality": 120}],
+            },
+            {
+                "friendly_name": "hall_bulb",
+                "device_type": "Router",
+                "depth": 1,
+                "neighbors": [
+                    {"ieee": "0x00124b0000coord", "linkquality": 150},
+                    {"name": "cellar_bulb", "linkquality": 21},
+                ],
+            },
+            {"name": "cellar_bulb", "type": "EndDevice", "depth": 2},
+            {"name": "ghost_sensor", "type": "EndDevice"},
+        ]
+    },
+}
+
+_TOPOLOGY_FIXTURE_DEVICES = [
+    {
+        "friendly_name": "hall_bulb",
+        "ieee_address": "0x000d6f0001",
+        "type": "Router",
+        "definition": {"model": "TRADFRI bulb E27", "vendor": "IKEA"},
+        "power_source": "mains",
+        "supported": True,
+    },
+    {
+        "friendly_name": "cellar_bulb",
+        "ieee_address": "0x000d6f0002",
+        "type": "EndDevice",
+        "definition": {"model": "TRADFRI bulb E14", "vendor": "IKEA"},
+        "power_source": "battery",
+        "supported": True,
+    },
+]
+
+
+class TestNetworkTopology:
+    def _client(self):
+        client = FakeBridgeClient()
+        client.set_response("networkmap", dict(_TOPOLOGY_MAP))
+        return client
+
+    def test_topology_json_shape(self, fake_client):
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "topology"])
+            assert result.exit_code == 0, result.output
+            data = json.loads(result.output)
+            assert data["summary"]["nodes"] == 4
+            assert data["summary"]["coordinator"] == 1
+            assert data["summary"]["routers"] == 1
+            assert data["summary"]["end_devices"] == 2
+            # the flaky 21-LQI hop is the drill-down target
+            assert data["summary"]["weak_links"] == 1
+            assert data["weak_links"][0]["linkquality"] == 21
+            assert data["weak_links"][0]["target"] == "hall_bulb"
+            assert data["summary"]["isolated"] == ["ghost_sensor"]
+            assert data["summary"]["deepest_node"] == "cellar_bulb"
+            assert data["summary"]["max_depth"] == 2
+            # one networkmap request under the hood, routes skipped by default
+            assert client.requests[0] == ("networkmap", {"type": "raw", "routes": False})
+
+    def test_topology_plain_output(self, fake_client):
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "network", "topology"])
+            assert result.exit_code == 0, result.output
+            assert "summary" in result.output
+            assert "weak_links" in result.output
+            assert "nodes" in result.output
+
+    def test_topology_min_lqi_raises_everything_below_it(self, fake_client):
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(
+                cli,
+                ["--mqtt-host", "x", "--json", "network", "topology", "--min-lqi", "200"],
+            )
+            assert result.exit_code == 0, result.output
+            data = json.loads(result.output)
+            qualities = [w["linkquality"] for w in data["weak_links"]]
+            assert qualities == sorted(qualities)
+            assert len(qualities) == 3  # 150, 120, 21 — only 200 itself is out
+
+    def test_topology_routes_flag_forwarded(self, fake_client):
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "network", "topology", "--routes"])
+            assert result.exit_code == 0, result.output
+            assert client.requests[0][1]["routes"] is True
+
+    def test_topology_min_lqi_out_of_range(self, fake_client):
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(
+                cli, ["--mqtt-host", "x", "network", "topology", "--min-lqi", "300"]
+            )
+            assert result.exit_code == 2
+
+    def test_topology_empty_response_still_zeroed_summary(self, fake_client):
+        client = FakeBridgeClient()
+        client.set_response("networkmap", {})
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "topology"])
+            assert result.exit_code == 0, result.output
+            data = json.loads(result.output)
+            assert data["summary"]["nodes"] == 0
+            assert data["weak_links"] == []
+
+    def test_raw_map_command_untouched(self, fake_client):
+        # `network map` keeps returning z2m's untouched payload next to the
+        # analyzed view — no behavior change for existing scripts.
+        client = self._client()
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "map"])
+            assert result.exit_code == 0, result.output
+            assert json.loads(result.output)["data"]["nodes"]
+            assert client.requests[0][1]["routes"] is True
+
+
+class TestTopologyWorkflow:
+    def test_topology_then_inventory_drilldown(self, fake_client):
+        # dashboard-then-drill-down: the weak-link target from `network
+        # topology` must exist in the retained inventory `device show` reads.
+        client = FakeBridgeClient()
+        client.set_response("networkmap", dict(_TOPOLOGY_MAP))
+        client.set_retained("zigbee2mqtt/bridge/devices", json.dumps(_TOPOLOGY_FIXTURE_DEVICES))
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            result = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "topology"])
+            assert result.exit_code == 0, result.output
+            data = json.loads(result.output)
+            culprit = sorted(data["weak_links"], key=lambda w: w["linkquality"])[0]
+            name = (
+                culprit["source"]
+                if culprit["source"] in (n["name"] for n in data["nodes"])
+                and culprit["source"] != culprit["target"]
+                else culprit["target"]
+            )
+            result2 = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "device", "show", name])
+            assert result2.exit_code == 0, result2.output
+            shown = json.loads(result2.output)
+            assert shown["ieee_address"] == "0x000d6f0002"
+
+    def test_map_and_topology_agree_on_node_set(self, fake_client):
+        # both commands ride the same networkmap request; the analyzed view
+        # must account for every node the raw dump shows.
+        client = FakeBridgeClient()
+        client.set_response("networkmap", dict(_TOPOLOGY_MAP))
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            raw = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "map"])
+            topo = _runner().invoke(cli, ["--mqtt-host", "x", "--json", "network", "topology"])
+            assert raw.exit_code == 0, raw.output
+            assert topo.exit_code == 0, topo.output
+            nodes_raw = json.loads(raw.output)["data"]["nodes"]
+            data = json.loads(topo.output)
+            assert data["summary"]["nodes"] == len(nodes_raw)
+            analyzed_names = {n["name"] for n in data["nodes"]}
+            raw_names = {n.get("friendly_name") or n["name"] for n in nodes_raw}
+            assert analyzed_names == raw_names

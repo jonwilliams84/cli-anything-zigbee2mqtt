@@ -527,3 +527,288 @@ def pair_step(
         result["permit_join"] = response
     result.update(await_join(client, timeout=timeout))
     return result
+
+
+# ── mesh topology analysis (v0.17.0 refine) ──────────────────────────────────
+
+
+def normalize_map_payload(map_payload) -> dict:
+    """Reduce any observed networkmap response shape to {nodes, links}.
+
+    z2m has shipped network map payloads in several layouts over its history
+    (``{"data": {...}}`` request/response envelope, ``{"value": {...}}``,
+    and the older ``links``-only format where nodes are implied by the link
+    endpoints). Client-free: this takes whatever ``bridge/response/networkmap``
+    (via :func:`network_map`) returned and returns the flat
+    ``{"nodes": [...], "links": [...]}`` pair the analyzer consumes.
+    Non-dict input or no recognizable payload yields ``{"nodes": [], "links": []}``.
+    """
+    out: dict = {"nodes": [], "links": []}
+    if not isinstance(map_payload, dict):
+        return out
+    body = map_payload
+    for wrapper in ("data", "value", "map"):
+        if isinstance(body, dict) and not (
+            isinstance(body.get("nodes"), list) or isinstance(body.get("links"), list)
+        ):
+            inner = body.get(wrapper)
+            if isinstance(inner, dict):
+                body = inner
+    if isinstance(body, dict):
+        nodes = body.get("nodes")
+        if isinstance(nodes, list):
+            out["nodes"] = [n for n in nodes if isinstance(n, dict)]
+        links = body.get("links")
+        if isinstance(links, list):
+            out["links"] = [l for l in links if isinstance(l, dict)]
+    if not out["nodes"] and out["links"]:
+        # links-only layout: synthesize the node list from link endpoints
+        names: list[str] = []
+        for link in out["links"]:
+            for side in ("source", "target"):
+                name = _link_side_name(link.get(side))
+                if name and name not in names:
+                    names.append(name)
+        out["nodes"] = [{"name": n} for n in names]
+    return out
+
+
+def _link_side_name(side) -> Optional[str]:
+    """Name of one endpoint of a link entry (dict form or bare string)."""
+    if isinstance(side, str):
+        return side or None
+    if not isinstance(side, dict):
+        return None
+    for key in ("name", "friendly_name", "ieee"):
+        value = side.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _node_name(node: dict) -> str:
+    for key in ("friendly_name", "name", "device_name", "device"):
+        value = node.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _node_type(node: dict) -> str:
+    for key in ("device_type", "type"):
+        value = node.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return "unknown"
+
+
+def _link_lqi(entry: dict) -> Optional[float]:
+    """Numeric LQI on a link/neighbor entry, whatever z2m named the key.
+
+    Integers pass through as integers (LQI is 0-255); floats are kept for
+    sources that report fractional values.
+    """
+    for key in ("linkquality", "lqi", "link_quality"):
+        value = entry.get(key)
+        if isinstance(value, (int, float)):
+            return value
+    return None
+
+
+def analyze_network_map(map_payload, *, min_lqi: int = 60) -> dict:
+    """Derive mesh-health facts from a raw network map — client-free.
+
+    The one pass over z2m's ``networkmap`` response, so CLI users never
+    hand-decode ``nodes``/``neighbors``/``links``:
+
+    * ``summary`` — node counts per type (coordinator / router / end device),
+      link count, linkquality min/avg/max across all links, and the deepest
+      node (mesh hop depth).
+    * ``weak_links`` — every link whose LQI is below ``min_lqi`` (0-255 scale),
+      worst first. Zigbee LQI under ~50 usually means a flaky hop; this is the
+      drill-down target.
+    * ``isolated`` — non-coordinator nodes with no neighbor/link edges at all:
+      sleeping end devices whose parent entry never arrived, or nodes that
+      dropped off the mesh.
+    * ``nodes`` — one row per node (name, type, depth, neighbor count, best /
+      worst neighbor LQI).
+
+    Same source as ``network map``, so the numbers always agree with the raw
+    dump; this is the analysis the z2m frontend draws as a graph.
+    """
+    normalized = normalize_map_payload(map_payload)
+    nodes = normalized["nodes"]
+    links = normalized["links"]
+
+    # Seed a row per node (z2m layout: one entry per mesh member).
+    rows_by_name: dict = {}
+    for node in nodes:
+        name = _node_name(node) or "(unnamed)"
+        depth = node.get("depth") if isinstance(node.get("depth"), (int, float)) else None
+        rows_by_name[name] = {
+            "name": name,
+            "type": _node_type(node),
+            "depth": depth,
+            "neighbors": 0,
+            "best_lqi": None,
+            "worst_lqi": None,
+        }
+
+    # Flat link table: from the `links` array when the map ships one, else
+    # derived from each node's neighbor list (neighbor -> node). LQI is on the
+    # 0-255 Zigbee scale wherever z2m named it linkquality/lqi/link_quality.
+    link_rows: list = []
+    if links:
+        for link in links:
+            link_rows.append(
+                {
+                    "source": _link_side_name(link.get("source")) or "",
+                    "target": _link_side_name(link.get("target")) or "",
+                    "linkquality": _link_lqi(link),
+                }
+            )
+    else:
+        for node in nodes:
+            name = _node_name(node) or "(unnamed)"
+            neighbors = node.get("neighbors")
+            if not isinstance(neighbors, list):
+                continue
+            for neighbor in neighbors:
+                if not isinstance(neighbor, dict):
+                    continue
+                neighbor_name = _link_side_name(neighbor)
+                if not neighbor_name:
+                    continue
+                link_rows.append(
+                    {
+                        "source": neighbor_name,
+                        "target": name,
+                        "linkquality": _link_lqi(neighbor),
+                    }
+                )
+
+    # Ensure link endpoints that never got a node entry still produce a row
+    # (older maps implied nodes purely through links).
+    for link in link_rows:
+        for name in (link["source"], link["target"]):
+            if name and name not in rows_by_name:
+                rows_by_name[name] = {
+                    "name": name,
+                    "type": "unknown",
+                    "depth": None,
+                    "neighbors": 0,
+                    "best_lqi": None,
+                    "worst_lqi": None,
+                }
+
+    # Roll the link table up into per-node edges + LQI spread.
+    for link in link_rows:
+        for name in (link["source"], link["target"]):
+            if not name:
+                continue
+            row = rows_by_name[name]
+            row["neighbors"] += 1
+            lqi = link["linkquality"]
+            if lqi is not None:
+                row["best_lqi"] = (
+                    int(max(lqi, row["best_lqi"])) if row["best_lqi"] is not None else int(lqi)
+                )
+                row["worst_lqi"] = (
+                    int(min(lqi, row["worst_lqi"])) if row["worst_lqi"] is not None else int(lqi)
+                )
+
+    # Node order: declared nodes first (map order), then link-implied extras.
+    order: list = []
+    for node in nodes:
+        name = _node_name(node) or "(unnamed)"
+        if name not in order:
+            order.append(name)
+    for name in rows_by_name:
+        if name not in order:
+            order.append(name)
+    for row in rows_by_name.values():
+        if row["neighbors"] == 0:
+            nlist = 0
+            for node in nodes:
+                if _node_name(node) == row["name"]:
+                    neighbors = node.get("neighbors")
+                    if isinstance(neighbors, list):
+                        nlist = len(
+                            [n for n in neighbors if isinstance(n, dict) and _link_side_name(n)]
+                        )
+                    row["neighbors"] = nlist
+                    break
+
+    lqis = [l["linkquality"] for l in link_rows if l["linkquality"] is not None]
+    type_counts = {"coordinator": 0, "router": 0, "end_device": 0, "other": 0}
+    for name in order:
+        t = rows_by_name[name]["type"].lower()
+        if "coordinator" in t:
+            type_counts["coordinator"] += 1
+        elif "router" in t:
+            type_counts["router"] += 1
+        elif "end" in t:
+            type_counts["end_device"] += 1
+        else:
+            type_counts["other"] += 1
+
+    deepest = None
+    max_depth = None
+    for name in order:
+        depth = rows_by_name[name]["depth"]
+        if isinstance(depth, (int, float)) and (max_depth is None or depth > max_depth):
+            max_depth = int(depth)
+            deepest = name
+
+    linked_names: set = set()
+    for link in link_rows:
+        for name in (link["source"], link["target"]):
+            if name:
+                linked_names.add(name)
+    isolated = [
+        n
+        for n in order
+        if rows_by_name[n]["type"].lower() != "coordinator" and n not in linked_names
+    ]
+
+    weak_links = [
+        {"source": l["source"], "target": l["target"], "linkquality": l["linkquality"]}
+        for l in link_rows
+        if l["linkquality"] is not None and l["linkquality"] < min_lqi
+    ]
+    weak_links.sort(key=lambda l: l["linkquality"])
+
+    return {
+        "summary": {
+            "nodes": len(order),
+            "routers": type_counts["router"],
+            "end_devices": type_counts["end_device"],
+            "coordinator": type_counts["coordinator"],
+            "other": type_counts["other"],
+            "links": len(link_rows),
+            "linkquality_min": int(min(lqis)) if lqis else None,
+            "linkquality_avg": round(sum(lqis) / len(lqis), 1) if lqis else None,
+            "linkquality_max": int(max(lqis)) if lqis else None,
+            "max_depth": max_depth,
+            "deepest_node": deepest,
+            "weak_links": len(weak_links),
+            "isolated": isolated,
+        },
+        "weak_links": weak_links,
+        "nodes": [rows_by_name[n] for n in order],
+    }
+
+
+def network_topology(
+    client: BridgeClient, *, min_lqi: int = 60, routes: bool = False, timeout: float = 60.0
+) -> dict:
+    """Fresh networkmap request, collapsed into a mesh-health analysis.
+
+    Transport wrapper behind ``network topology``: one ``networkmap``
+    request (raw shape; routes enumeration skipped unless ``routes`` —
+    the analyzer only reads neighbors/links, so skipping routes makes the
+    30-60 s generation window cheaper), then the client-free
+    :func:`analyze_network_map` pass.
+    """
+    raw = network_map(client, type_="raw", routes=routes, timeout=timeout)
+    return analyze_network_map(raw, min_lqi=min_lqi)

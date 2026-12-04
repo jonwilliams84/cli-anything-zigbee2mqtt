@@ -45,7 +45,7 @@ overrides also work: `CLI_Z2M_MQTT_HOST`, `CLI_Z2M_BASE_TOPIC`, etc.
 | `group` | `list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt` — the first six after `state` are lighting groupcasts (v0.10.0), the last five cover groupcasts (v0.15.0) |
 | `scene` | `list / store / recall / add / rename / remove / remove-all` — Zigbee scenes on a device or group |
 | `ota` | `check [name \| --all] / update / abort / schedule / unschedule` — `check --all` sweeps the whole network for pending firmware; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer |
-| `network` | `permit-join on/off / map / touchlink-* / coordinator-check / backup / stats / watch-join / await-join` — `stats` is the one-shot fleet health summary (v0.12.0); `watch-join` / `await-join` (v0.16.0) answer "did my new device join?" |
+| `network` | `permit-join on/off / map / topology / touchlink-* / coordinator-check / backup / stats / watch-join / await-join` — `stats` is the one-shot fleet health summary (v0.12.0); `topology` (v0.17.0) analyzes the mesh for weak links and isolated nodes; `watch-join` / `await-join` (v0.16.0) answer "did my new device join?" |
 | `install-code` | `add / remove` — pre-register codes for join-protected devices (Bosch, certain Aqara) |
 | `converter` | `list / show / add / remove / save` — `save` pushes a converter through the MQTT bridge API (saved **and** hot-loaded, no restart, no kubectl); `list / show / remove` also have `--via-mqtt` variants against the bridge's retained inventory |
 | `extension` | `list / show / save / remove` — z2m extensions (deeper than converters); managed entirely over MQTT (same bridge API the `converter` save path uses) |
@@ -388,6 +388,50 @@ count of `status == "low"` rows in `device battery`. Gate scripts can check
 one number and hand off to the row-level command for detail. As everywhere
 else in this harness, `--json` emits the full report as JSON; plain mode
 prints each top-level block as `key: value` / `key: {…}` lines.
+
+### Mesh topology: weak links and isolated nodes (v0.17.0)
+
+`network stats` tells you *how* your fleet is doing; `network topology`
+tells you *why* devices drop out. z2m's network map has always been available
+(`network map --type raw`) but as one untouched z2m payload — nodes,
+neighbors, links in whatever layout the running z2m ships — that you decode
+by hand (or with jq) before any of it is actionable, exactly the view the
+z2m frontend draws as a graph. `network topology` requests a fresh network
+map and collapses it into mesh-health facts:
+
+```bash
+cli-anything-zigbee2mqtt --json network topology
+cli-anything-zigbee2mqtt --json network topology --min-lqi 80   # stricter
+```
+
+* **`summary`** — node counts per type (coordinator / router / end device /
+  other), link count, linkquality min / avg / max, the deepest node (`max_depth`
+  / `deepest_node`: each extra mesh hop is another battery-drawn, loss-prone
+  link), and `isolated` — non-coordinator nodes with no mesh edges at all
+  (a sleeping end device whose parent entry never arrived, or a node that
+  fell off the mesh).
+* **`weak_links`** — every link below `--min-lqi` (default 60 on the 0-255
+  Zigbee scale), worst first, each as `{source, target, linkquality}`. LQI
+  under ~50 usually means a flaky hop; this list is the drill-down target.
+* **`nodes`** — one row per mesh member (`name`, `type`, `depth`, neighbor
+  count, best/worst neighbor LQI), so the jump from "which hop is bad" to
+  "how is this node doing overall" is the same output, no second round trip.
+
+The analysis is schema-tolerant on purpose: z2m has shipped network maps as
+a request/response envelope (`data: {nodes, links}`), a `value` wrapper, and
+an older links-only layout — all reduce to the same report, and link LQI is
+read from `linkquality` / `lqi` / `link_quality` wherever it appears. Route
+enumeration is skipped by default (`--routes` adds it back): the analysis
+reads neighbors/links only, so map generation is faster.
+
+Because `network map` and `network topology` ride the same `networkmap`
+request, the numbers always agree with the raw dump — and `network map`
+itself is unchanged for existing scripts. Typical loop:
+
+```bash
+cli-anything-zigbee2mqtt --json network topology          # find the weak hop
+cli-anything-zigbee2mqtt --json device show cellar_bulb   # who's on it
+```
 
 ### Pairing workflow: watch-join / await-join (v0.16.0)
 

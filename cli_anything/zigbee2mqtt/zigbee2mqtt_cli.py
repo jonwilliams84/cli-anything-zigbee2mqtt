@@ -2209,6 +2209,35 @@ def network_map_cmd(ctx, type_, no_routes):
         emit(ctx, admin.network_map(c, type_=type_, routes=not no_routes))
 
 
+@network_grp.command("topology")
+@click.option(
+    "--min-lqi",
+    default=60,
+    type=click.IntRange(0, 255),
+    show_default=True,
+    help="Links below this LQI (0-255) are flagged as weak.",
+)
+@click.option(
+    "--routes",
+    is_flag=True,
+    default=False,
+    help="Enumerate routes too (the analysis itself does not use them).",
+)
+@click.pass_context
+def network_topology_cmd(ctx, min_lqi, routes):
+    """Analyze the mesh: node rollup, weak links (< min LQI), isolated nodes.
+
+    Requests a fresh network map (30-60s while z2m polls every router) and
+    collapses it into the mesh-health facts the raw dump makes you
+    hand-decode: per-type node counts, linkquality min/avg/max, deepest
+    node, every weak link worst-first, and non-coordinator nodes with no
+    mesh edges at all. Use `network map --type raw` when you want the
+    untouched z2m payload.
+    """
+    with make_client(ctx) as c:
+        emit(ctx, admin.network_topology(c, min_lqi=min_lqi, routes=routes))
+
+
 @network_grp.command("touchlink-scan")
 @click.pass_context
 def network_touchlink_scan(ctx):
