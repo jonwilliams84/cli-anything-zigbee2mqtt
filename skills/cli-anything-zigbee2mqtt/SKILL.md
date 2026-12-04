@@ -1,6 +1,6 @@
 ---
 name: cli-anything-zigbee2mqtt
-description: CLI harness for Zigbee2MQTT — bridge control, device list/rename/remove/configure/interview, exposes introspection, endpoint/cluster and configured-reporting introspection, the bridge cluster dictionary (bridge definitions), availability checks and offline sweeps, device ping liveness round trip, raw ZCL cluster attribute read/write, direct bind/unbind + bindings inspection, last-seen staleness sweeps, inventory search by name/model/vendor/power/exposes capability (device find), Identify-effect flash to locate a device physically (device identify), retained-state one-shot reads, generate starter external converters from interview data, manual attribute reporting setup, group management with options plus groupcast set/get/state and the lighting convenience layer groupcast to rooms (group on/off/toggle/brightness/color/color-temp), cover convenience commands for blinds, curtains and shades with slat tilt (device open/close/stop/position/tilt plus the group groupcast twins where tilt publishes tilt_position), Zigbee scene store/recall/add/rename/remove on devices or groups, OTA firmware updates including a whole-network firmware sweep (ota check --all), aborting a stuck transfer (ota abort) and firmware downgrade (--downgrade), permit-join paired with join-event watching (network watch-join | network await-join — stream or block for device_joined / device_announce / interview-failed events, enriched from the retained inventory), network map, touchlink, a one-shot fleet health summary (network stats: device/availability/battery/linkquality totals plus the weakest batteries), install-code pre-registration for join-protected devices, external converters (file ops via kubectl plus a full MQTT bridge path — converter save hot-loads without a restart), and extension file management, plus a raw bridge-request escape hatch (bridge request <path>) that covers any current or future bridge request/response endpoint, including custom ones registered by z2m extensions. Talks to a running z2m process over its MQTT request/response API.
+description: CLI harness for Zigbee2MQTT — bridge control, device list/rename/remove/configure/interview, exposes introspection, endpoint/cluster and configured-reporting introspection, the bridge cluster dictionary (bridge definitions), availability checks and offline sweeps, device ping liveness round trip, raw ZCL cluster attribute read/write, direct bind/unbind + bindings inspection, last-seen staleness sweeps, inventory search by name/model/vendor/power/exposes capability (device find), Identify-effect flash to locate a device physically (device identify), retained-state one-shot reads, generate starter external converters from interview data, manual attribute reporting setup, group management with options plus groupcast set/get/state and the lighting convenience layer groupcast to rooms (group on/off/toggle/brightness/color/color-temp), cover convenience commands for blinds, curtains and shades with slat tilt (device open/close/stop/position/tilt plus the group groupcast twins where tilt publishes tilt_position), Zigbee scene store/recall/add/rename/remove on devices or groups, OTA firmware updates including a whole-network firmware sweep (ota check --all), aborting a stuck transfer (ota abort) and firmware downgrade (--downgrade), permit-join paired with join-event watching (network watch-join | network await-join — stream or block for device_joined / device_announce / interview-failed events, enriched from the retained inventory), network map plus its analyzed view (network topology: weak links below an LQI threshold, isolated nodes, mesh depth), touchlink, a one-shot fleet health summary (network stats: device/availability/battery/linkquality totals plus the weakest batteries), install-code pre-registration for join-protected devices, external converters (file ops via kubectl plus a full MQTT bridge path — converter save hot-loads without a restart), and extension file management, plus a raw bridge-request escape hatch (bridge request <path>) that covers any current or future bridge request/response endpoint, including custom ones registered by z2m extensions. Talks to a running z2m process over its MQTT request/response API.
 ---
 
 # cli-anything-zigbee2mqtt
@@ -29,7 +29,9 @@ agent can reliably tell whether an operation succeeded.
 - Driving a whole room at once (`group set`) instead of looping over members —
   or the validated shortcuts (`group on`, `group brightness`, `group color`…).
 - Capturing or replaying a lighting scene (`scene store` / `scene recall`).
-- Generating a network map (raw / graphviz / plantuml).
+- Generating a network map (raw / graphviz / plantuml) — or the analyzed view
+  (`network topology`): weak links below an LQI threshold, isolated
+  non-coordinator nodes, per-type mesh node rollup and deepest-node depth.
 - Asking "is anything wrong right now?" in one call — totals for devices,
   availability, battery health and linkquality (`network stats`); drill down
   with the row-level sweeps (`device availability-sweep`, `device battery`).
@@ -62,7 +64,7 @@ Two external deps:
 | `group` | `group list`, `group add <name>`, `group remove <name>`, `group rename <from> <to>`, `group add-member <group> <device>`, `group remove-member <group> <device>`, `group remove-all <group>`, `group options <name> '{"transition":1.5,"retain":true}'`, `group members <name>`, `group set <name> state=ON brightness=200 transition=2`, `group get <name> state brightness`, `group state <name>` (one-shot retained), `group on/off/toggle <name> [--transition S]`, `group brightness <name> 0-254 [--transition S]`, `group color <name> red|#ff8800|'255,136,0' [--transition S]`, `group color-temp <name> mireds [--kelvin] [--transition S]` (lighting groupcasts; values validated pre-connect, unknown groups abort before publishing), `group open/close/stop/position/tilt <name>` (cover groupcasts — one groupcast drives every cover in the room; same pre-connect validation and group-resolution guard) |
 | `scene` | `scene list <target>`, `scene store <target> <id> --name Chill`, `scene recall <target> <id>`, `scene add <target> <id> --state ON --brightness 200 --color-temp 370 --transition 2`, `scene rename <target> <id> <name>`, `scene remove <target> <id>`, `scene remove-all <target> --yes` — TARGET is a device or group friendly_name; add `--endpoint <n>` for multi-gang devices |
 | `ota` | `ota check <name>`, `ota check --all` (network firmware sweep), `ota check --all --with-update`, `ota check <name> --downgrade`, `ota update <name>`, `ota update <name> --downgrade`, `ota abort <name>` (stop a running transfer), `ota schedule <name> [--downgrade]`, `ota unschedule <name>` |
-| `network` | `network permit-join on --time 60`, `network permit-join off`, `network watch-join [--duration S]` (stream device_joined / device_announce / device_interview_failed events; non-join events filtered), `network await-join [--timeout S]` (block for the first join event; interview failures end the wait; time out exits 1; result enriched with model / vendor from the retained inventory), `network await-join --permit [--time S]` (open the network and wait in one round trip), `network map --type graphviz`, `network touchlink-scan`, `network coordinator-check`, `network backup`, `network stats [--duration S] [--below N]` (one-shot fleet health report) |
+| `network` | `network permit-join on --time 60`, `network permit-join off`, `network watch-join [--duration S]` (stream device_joined / device_announce / device_interview_failed events; non-join events filtered), `network await-join [--timeout S]` (block for the first join event; interview failures end the wait; time out exits 1; result enriched with model / vendor from the retained inventory), `network await-join --permit [--time S]` (open the network and wait in one round trip), `network map --type graphviz`, `network touchlink-scan`, `network coordinator-check`, `network backup`, `network stats [--duration S] [--below N]` (one-shot fleet health report), `network topology [--min-lqi N] [--routes]` (v0.17.0: analyze the mesh — node counts per type, linkquality min/avg/max, deepest node, weak links below `--min-lqi` worst-first, isolated non-coordinator nodes; requests a fresh networkmap, schema-tolerant across z2m map layouts) |
 | `install-code` | `install-code add <QR-text>`, `install-code remove <QR-text>` — pre-register codes for join-protected devices (Bosch, certain Aqara) |
 | `converter` | `converter list`, `converter list --via-mqtt` (retained bridge inventory), `converter show <name.js>`, `converter show <name.js> --via-mqtt`, `converter add <name.js> ./local.js` (kubectl file upload), `converter save <name.js> ./local.js` (MQTT bridge API — saved AND hot-loaded, no restart / kubectl), `converter remove <name.js>`, `converter remove <name.js> --via-mqtt` (hot-unload) |
 | `extension` | `extension list`, `extension show <name.js>`, `extension save <name.js> ./local.js`, `extension remove <name.js>` — z2m extensions (deeper than converters) via MQTT |
@@ -202,6 +204,19 @@ row-level sweeps read, so `availability.offline` equals the offline rows of
 `device availability-sweep` and `battery.low` equals the `low` rows of
 `device battery` — gate on the report, drill down with the sweeps.
 
+**`network topology` analyzes the mesh, `network map` dumps it raw.** `network
+topology` requests a fresh networkmap (~30-60s; route enumeration skipped
+unless `--routes` — the analysis does not use routes) and returns:
+`summary` (node counts per type, link count, linkquality min/avg/max,
+max_depth + deepest_node, weak_links count, isolated list), `weak_links`
+(every link below `--min-lqi`, default 60 on the 0-255 scale, worst first)
+and `nodes` (name/type/depth/neighbors/best/worst LQI per node). `isolated`
+lists non-coordinator nodes with no edges at all — an end device that lost
+its parent, or never got interviewed. The analyzer is schema-tolerant: z2m
+has shipped maps as `data: {...}`, `value: {...}` and links-only layouts,
+and it reads `linkquality`/`lqi`/`link_quality` keys wherever found.
+`network map --type raw` is unchanged — same request, untouched payload.
+
 **External converters override the upstream `zigbee-herdsman-converters`
 definitions.** Drop a `.js` file in z2m's `data/external_converters/` and z2m
 re-publishes MQTT discovery with whatever you've overridden. `converter add`
@@ -235,6 +250,7 @@ cli-anything-zigbee2mqtt device rename <auto-generated-name> <friendly-name>
 
 ```bash
 cli-anything-zigbee2mqtt --json network stats
+cli-anything-zigbee2mqtt --json network topology | jq '.summary.weak_links, .summary.isolated'
 cli-anything-zigbee2mqtt --json bridge info | jq '.coordinator, .restart_required, .permit_join'
 cli-anything-zigbee2mqtt --json bridge health
 cli-anything-zigbee2mqtt --json device list | jq '[.[] | select(.interview_completed==false)]'

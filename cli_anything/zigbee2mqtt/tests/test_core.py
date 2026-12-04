@@ -4982,3 +4982,267 @@ class TestPairStep:
 
         with pytest.raises(MqttError):
             admin_core.pair_step(FakeJoinClient(), timeout=0.05)
+
+
+# ── mesh topology analysis (v0.17.0 refine) ──────────────────────────────────
+
+
+# z2m's networkmap raw response (request/response envelope, modern layout).
+_ENVELOPE = {
+    "status": "ok",
+    "transaction": "tx1",
+    "data": {
+        "nodes": [
+            {
+                "name": "0x00124b0000coord",
+                "type": "Coordinator",
+                "depth": 0,
+                "neighbors": [{"name": "router_hall", "linkquality": 100}],
+            },
+            {
+                "friendly_name": "router_hall",
+                "device_type": "Router",
+                "depth": 1,
+                "neighbors": [
+                    {"ieee": "0x00124b0000coord", "linkquality": 128},
+                    {"name": "bulb_cellar", "linkquality": 44},
+                    {"name": "sensor_attic", "linkquality": 90},
+                ],
+            },
+            {"name": "bulb_cellar", "type": "EndDevice", "depth": 2},
+            {"name": "sensor_attic", "type": "EndDevice"},
+            {"name": "gp_thing", "type": "GreenPower"},
+        ]
+    },
+}
+
+
+class TestNormalizeMapPayload:
+    def test_unwraps_data_envelope(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        out = admin_core.normalize_map_payload(_ENVELOPE)
+        names = [n.get("name") or n.get("friendly_name") for n in out["nodes"]]
+        assert names[:3] == ["0x00124b0000coord", "router_hall", "bulb_cellar"]
+        assert out["links"] == []
+
+    def test_unwraps_value_envelope(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        out = admin_core.normalize_map_payload({"value": {"nodes": [{"name": "a"}], "links": []}})
+        assert len(out["nodes"]) == 1
+
+    def test_flat_map_passthrough(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        out = admin_core.normalize_map_payload({"nodes": [{"name": "a"}], "links": []})
+        assert out["nodes"] == [{"name": "a"}]
+
+    def test_links_only_layout_synthesizes_nodes(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        payload = {
+            "links": [
+                {"source": {"name": "a"}, "target": {"name": "b"}, "linkquality": 30},
+                {"source": {"name": "b"}, "target": {"name": "a"}, "linkquality": 20},
+            ]
+        }
+        out = admin_core.normalize_map_payload(payload)
+        assert sorted(n["name"] for n in out["nodes"]) == ["a", "b"]
+
+    def test_non_dict_and_empty_input_yield_empty(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        for bad in (None, "x", 42, {}):
+            out = admin_core.normalize_map_payload(bad)
+            assert out == {"nodes": [], "links": []}
+
+    def test_non_dict_entries_filtered(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        out = admin_core.normalize_map_payload(
+            {"nodes": [{"name": "a"}, "junk", None], "links": ["junk"]}
+        )
+        assert out["nodes"] == [{"name": "a"}]
+        assert out["links"] == []
+
+
+class TestAnalyzeNetworkMap:
+    def test_full_summary_counts(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        summary = admin_core.analyze_network_map(_ENVELOPE)["summary"]
+        assert summary["nodes"] == 5
+        assert summary["coordinator"] == 1
+        assert summary["routers"] == 1
+        assert summary["end_devices"] == 2
+        assert summary["other"] == 1  # GreenPower
+
+    def test_links_derived_from_neighbor_lists(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        summary = admin_core.analyze_network_map(_ENVELOPE)["summary"]
+        # coord->router, router->coord, router->bulb, router->sensor = 4 edges
+        assert summary["links"] == 4
+        assert summary["linkquality_min"] == 44
+        assert summary["linkquality_max"] == 128
+        assert summary["linkquality_avg"] == round((100 + 128 + 44 + 90) / 4, 1)
+
+    def test_weak_links_sorted_worst_first(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        result = admin_core.analyze_network_map(_ENVELOPE, min_lqi=60)
+        weak = result["weak_links"]
+        assert len(weak) == 1
+        assert weak[0]["linkquality"] == 44
+        assert weak[0]["source"] == "bulb_cellar"
+        assert weak[0]["target"] == "router_hall"
+
+    def test_min_lqi_boundary_counts_edge_as_ok(
+        self,
+    ):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        summary = admin_core.analyze_network_map(_ENVELOPE, min_lqi=90)["summary"]
+        # 44 and <90 links weak; lqi == 90 is not below the threshold
+        assert summary["weak_links"] == 1
+
+    def test_isolated_nodes(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        result = admin_core.analyze_network_map(_ENVELOPE)
+        # sensor_attic is linked (router_hall lists it); gp_thing has no
+        # edges from either side. Coordinators are never "isolated".
+        isolated = result["summary"]["isolated"]
+        assert isolated == ["gp_thing"]
+        assert "router_hall" not in isolated
+        assert "0x00124b0000coord" not in isolated
+
+    def test_deepest_node(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        summary = admin_core.analyze_network_map(_ENVELOPE)["summary"]
+        assert summary["max_depth"] == 2
+        assert summary["deepest_node"] == "bulb_cellar"
+
+    def test_node_rows_carry_best_worst_and_depth(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        rows = {r["name"]: r for r in admin_core.analyze_network_map(_ENVELOPE)["nodes"]}
+        assert rows["router_hall"]["depth"] == 1
+        # 3 neighbor entries it declares + the coord->router edge back-link
+        assert rows["router_hall"]["neighbors"] == 4
+        assert rows["router_hall"]["best_lqi"] == 128
+        assert rows["router_hall"]["worst_lqi"] == 44
+        assert rows["bulb_cellar"]["neighbors"] == 1  # someone lists it
+        assert rows["bulb_cellar"]["best_lqi"] == 44
+
+    def test_links_array_map(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        payload = {
+            "data": {
+                "nodes": [
+                    {"name": "a", "type": "Router", "depth": 0},
+                    {"name": "b", "type": "Coordinator", "depth": 1},
+                    {"name": "c", "type": "Router", "depth": 1},
+                ],
+                "links": [
+                    {"source": {"name": "b"}, "target": {"name": "a"}, "linkquality": 120},
+                    {"source": {"name": "c"}, "target": {"name": "b"}, "linkquality": 10},
+                    {"source": {"name": "d"}, "target": {"name": "a"}, "linkquality": 200},
+                ],
+            }
+        }
+        result = admin_core.analyze_network_map(payload, min_lqi=60)
+        assert [w["target"] for w in result["weak_links"]] == ["b"]
+        # link-implied node `d` gets its own row
+        names = [n["name"] for n in result["nodes"]]
+        assert names == ["a", "b", "c", "d"]
+        assert result["summary"]["links"] == 3
+        assert result["nodes"][0]["neighbors"] == 2
+
+    def test_links_without_lqi_are_not_weak(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        result = admin_core.analyze_network_map(
+            {
+                "data": {
+                    "nodes": [{"name": "a"}, {"name": "b"}],
+                    "links": [{"source": {"name": "a"}, "target": {"name": "b"}}],
+                }
+            },
+            min_lqi=60,
+        )
+        assert result["weak_links"] == []
+        assert result["summary"]["linkquality_min"] is None
+        assert result["summary"]["linkquality_avg"] is None
+
+    def test_empty_and_garbage_maps(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        for bad in ({}, "nope", None, 5):
+            summary = admin_core.analyze_network_map(bad)["summary"]
+            assert summary["nodes"] == 0
+            assert summary["links"] == 0
+            assert summary["weak_links"] == 0
+            assert summary["isolated"] == []
+            assert summary["deepest_node"] is None
+
+    def test_unnamed_node_kept(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        result = admin_core.analyze_network_map({"data": {"nodes": [{"type": "EndDevice"}]}})
+        assert result["nodes"][0]["name"] == "(unnamed)"
+        assert "(unnamed)" in result["summary"]["isolated"]
+
+
+class TestNetworkTopology:
+    def test_transport_wrapper_requests_raw_map_and_analyzes(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        client = _MapFake()
+        client.set_response("networkmap", dict(_ENVELOPE))
+        result = admin_core.network_topology(client, min_lqi=60)
+        assert client.requests == [("networkmap", {"type": "raw", "routes": False})]
+        assert result["summary"]["nodes"] == 5
+        assert result["weak_links"][0]["linkquality"] == 44
+
+    def test_routes_false_by_default_and_true_when_asked(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        client = _MapFake()
+        client.set_response("networkmap", dict(_ENVELOPE))
+        admin_core.network_topology(client, routes=True)
+        assert client.requests[-1][1]["routes"] is True
+
+    def test_bad_map_gives_zeroed_summary_not_an_error(self):
+        from cli_anything.zigbee2mqtt.core import admin as admin_core
+
+        client = _MapFake()
+        client.set_response("networkmap", {})
+        result = admin_core.network_topology(client)
+        assert result["summary"]["nodes"] == 0
+
+
+class _MapFake:
+    """BridgeClient-shaped fake that only answers networkmap requests."""
+
+    base_topic = "zigbee2mqtt"
+
+    def __init__(self):
+        self.requests: list = []
+        self._responses: dict = {}
+
+    def set_response(self, path, response):
+        self._responses[path] = response
+
+    def request(self, path, payload=None, *, timeout=15.0):
+        self.requests.append((path, payload))
+        return self._responses.get(path, {})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False

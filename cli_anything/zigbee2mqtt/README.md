@@ -82,6 +82,8 @@ cli-anything-zigbee2mqtt network watch-join --duration 120
 
 # Network map (graphviz DOT, ready to render with `dot -Tpng`)
 cli-anything-zigbee2mqtt --json network map --type graphviz
+# ...or the analyzed view: weak links, isolated nodes, mesh depth (v0.17.0)
+cli-anything-zigbee2mqtt --json network topology
 
 # Group control + scenes
 cli-anything-zigbee2mqtt group set kitchen-lights state=ON brightness=60
@@ -110,7 +112,7 @@ cli-anything-zigbee2mqtt converter remove my-override.js
 | `group` | list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt |
 | `scene` | list / store / recall / add / rename / remove / remove-all (Zigbee scenes on a device or group) |
 | `ota` | check / update / schedule / unschedule (`check --all` sweeps the network) |
-| `network` | permit-join / map / touchlink-* / coordinator-check / backup / stats — plus `watch-join` / `await-join` (v0.16.0): stream or block for the join events of the pairing workflow |
+| `network` | permit-join / map / topology / touchlink-* / coordinator-check / backup / stats — plus `watch-join` / `await-join` (v0.16.0): stream or block for the join events of the pairing workflow; `topology` (v0.17.0): weak links, isolated nodes and mesh depth from a fresh networkmap |
 | `converter` | list / show / add / remove (external_converters via kubectl) |
 | `config` | show / save |
 | `repl` | Interactive shell (default if no subcommand) |
@@ -136,6 +138,7 @@ cli_anything/zigbee2mqtt/
 │   │                       # + check_all (whole-network firmware sweep)
 │   ├── admin.py            # permit-join / map / touchlink / coordinator / backup
 │   │                       # + network stats + join events (watch_joins / await_join / enrich_join)
+│   │                       # + mesh topology analysis (normalize_map_payload / analyze_network_map / network_topology)
 │   ├── converters.py       # external_converters/ file mgmt (uses k8s_backend)
 │   ├── k8s_backend.py      # kubectl helpers
 │   └── project.py          # local connection profile

@@ -2,6 +2,59 @@
 
 All notable changes to this project are documented here.
 
+## [0.17.0] — 2026-12-04
+
+- **Mesh topology analysis (`network topology`)**: `network stats` (v0.12.0)
+  tells you *how* the fleet is doing; the raw network map has always been
+  there (`network map --type raw`) — but as one untouched z2m payload of
+  `nodes` / `neighbors` / `links` that you decode by hand (or with jq)
+  before any of it is actionable, exactly the picture the z2m frontend
+  draws as a graph. This release asks the *why* question in one command:
+  `network topology [--min-lqi N] [--routes]` — requests a fresh networkmap
+  and collapses it into mesh-health facts.
+  - `summary` — node counts per type (coordinator / router / end device /
+    other), link count, linkquality min / avg / max, `max_depth` /
+    `deepest_node` (each extra mesh hop is another battery-drawn, loss-prone
+    link), a `weak_links` tally, and `isolated` — non-coordinator nodes with
+    no mesh edges at all: a sleeping end device whose parent entry never
+    arrived, or a node that fell off the mesh.
+  - `weak_links` — every link below `--min-lqi` (default 60 on the 0-255
+    Zigbee scale), worst first, each as `{source, target, linkquality}`.
+    LQI under ~50 usually means a flaky hop; this list is the drill-down
+    target, straight into `device show <name>`.
+  - `nodes` — one row per mesh member (`name`, `type`, `depth`, neighbor
+    count, best/worst neighbor LQI), so the jump from "which hop is bad" to
+    "how is this node doing overall" is the same output, no second round
+    trip.
+  - Schema-tolerant by design: z2m has shipped network maps as a
+    request/response envelope (`data: {nodes, links}`), a `value` wrapper
+    and an older links-only layout — all reduce to the same report, and
+    link LQI is read from `linkquality` / `lqi` / `link_quality` wherever
+    it appears. Route enumeration is skipped by default (`--routes` adds it
+    back) because the analysis reads neighbors/links only — map generation
+    gets that much cheaper.
+  - Why it matters: mesh troubleshooting so far meant `network map --type
+    raw` + jq gymnastics, and the isolated-node case (an end device with no
+    edges) was invisible without it. The dashboard-then-drill-down loop is
+    now `network topology` → weak-link culprit → `device show`. `network
+    map --type raw` is unchanged — same request, untouched payload — so
+    existing scripts keep working, and `--json` output follows the same
+    gate-scriptable contract as every other command.
+- Core functions in `core/admin.py`, all client-free and unit-tested:
+  `normalize_map_payload` (any observed map shape → `{nodes, links}`),
+  `analyze_network_map` (the summary / weak-links / nodes pass, client-free
+  so it works against a recorded payload), and the transport wrapper
+  `network_topology(client, ...)` behind the command.
+- 29 new tests (20 unit + 9 E2E/workflow), suite at 1309 passed, coverage
+  97.29% (gate green). New tests: `test_core.py` — `TestNormalizeMapPayload`,
+  `TestAnalyzeNetworkMap`, `TestNetworkTopology`; `test_full_e2e.py` —
+  `TestNetworkTopology` (JSON shape / plain output / `--min-lqi` /
+  `--routes` forwarding / out-of-range LQI / empty map / `network map`
+  regression) and `TestTopologyWorkflow` (topology weak-link culprit →
+  `device show` drill-down; map/topology agreement on the node set).
+  Documentation updated in README.md, the package README, both SKILL.md
+  copies and TEST.md.
+
 ## [0.16.0] — 2026-11-23
 
 - **Pairing / join-event workflow (`network watch-join`, `network await-join`)**:
