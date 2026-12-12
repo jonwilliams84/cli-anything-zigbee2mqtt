@@ -44,7 +44,7 @@ overrides also work: `CLI_Z2M_MQTT_HOST`, `CLI_Z2M_BASE_TOPIC`, etc.
 | `device` | `list / find / show / rename / remove / configure / interview / options / set / get / watch / state / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen` — `open / close / stop / position / tilt` are the cover shortcuts (v0.15.0) |
 | `group` | `list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt` — the first six after `state` are lighting groupcasts (v0.10.0), the last five cover groupcasts (v0.15.0) |
 | `scene` | `list / store / recall / add / rename / remove / remove-all` — Zigbee scenes on a device or group |
-| `ota` | `check [name \| --all] / update / abort / schedule / unschedule` — `check --all` sweeps the whole network for pending firmware; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer |
+| `ota` | `check [name \| --all] / update / abort / schedule / unschedule / progress` — `check --all` sweeps the whole network for pending firmware; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer, `progress` (v0.18.0) streams the running (or scheduled) update live |
 | `network` | `permit-join on/off / map / topology / touchlink-* / coordinator-check / backup / stats / watch-join / await-join` — `stats` is the one-shot fleet health summary (v0.12.0); `topology` (v0.17.0) analyzes the mesh for weak links and isolated nodes; `watch-join` / `await-join` (v0.16.0) answer "did my new device join?" |
 | `install-code` | `add / remove` — pre-register codes for join-protected devices (Bosch, certain Aqara) |
 | `converter` | `list / show / add / remove / save` — `save` pushes a converter through the MQTT bridge API (saved **and** hot-loaded, no restart, no kubectl); `list / show / remove` also have `--via-mqtt` variants against the bridge's retained inventory |
@@ -112,6 +112,10 @@ cli-anything-zigbee2mqtt ota schedule 'balcony-temp' --downgrade  # battery devi
 
 # An update that hung mid-flash?
 cli-anything-zigbee2mqtt ota abort 'Radiator - Master Bedroom'
+
+# Watching a roll live (from a second shell, or after ota schedule):
+cli-anything-zigbee2mqtt ota progress 'Radiator - Master Bedroom'        # stream % + seconds left
+cli-anything-zigbee2mqtt --json ota progress 'Radiator - Master Bedroom'  # samples for scripts
 
 # What can this device actually do? (local read of the retained inventory)
 cli-anything-zigbee2mqtt device exposes 'Lounge Lamp'
@@ -471,6 +475,51 @@ Both commands follow the harness contract: row filtering and normalization
 and unit-tested, `--json` is gate-scriptable, and the composition with the
 existing surface is deliberate — `network permit-join` / `install-code add`,
 then `await-join`, then `device show <ieee>` for exposes and controls.
+
+### OTA progress: watch a firmware roll live (v0.18.0)
+
+`ota update` blocks until the whole flash completes — up to ten minutes of
+silence — and `ota schedule` runs the roll whenever the device next checks
+in, which for a battery sensor can be hours. Either way the question "how is
+that update actually going?" had no typed answer beyond the
+`bridge watch-events` firehose. z2m publishes OTA progress as the `update`
+property of the device's state topic (`updating` with percent and seconds
+remaining, then a final state when the roll ends), and `ota progress` streams
+it:
+
+```bash
+cli-anything-zigbee2mqtt ota progress 'Radiator - Master Bedroom' --duration 600
+# [1] updating 2.3% 340s left
+# [2] updating 18.9% 295s left
+# [3] idle 100%
+# 3 sample(s), last 'idle' 100%, update completed
+
+# while an update runs elsewhere: JSON samples for gate scripts
+cli-anything-zigbee2mqtt --json ota progress 'Radiator - Master Bedroom'
+```
+
+* Samples are plain rows (`state`, `progress`, `remaining`,
+  `installed_version`, `latest_version`, `seq`) — ordinary state publishes
+  (on/off, temperature) are filtered out, and both z2m payload layouts
+  (the modern `update` object and the legacy flat `update_state` /
+  `update_progress` keys) reduce to the same shape.
+* A first reading is forced by publishing `{"update": ""}` to
+  `<base>/<device>/get` (`--no-trigger` skips it); the watch then stays
+  subscribed until the update leaves `updating` — completion or failure —
+  or `--duration` elapses (default 300 s). `--no-stop-on-completion` keeps
+  the full window open, e.g. to see a device re-announce afterwards.
+* Text mode streams each sample live (`on_sample`), so a long transfer is
+  visible without waiting for the command to exit; `--json` is a pure
+  sample list. No update activity in the window prints a hint instead of
+  failing, so a scheduled roll that has not started yet is not an error.
+
+The composition is `ota check --all` (or `ota update --downgrade`) →
+`ota update` in one shell → `ota progress` in another; and after
+`ota schedule` the same `ota progress` window catches the roll whenever
+the device wakes up. Core functions `extract_update` (dual-layout state
+normalization), `summarize_progress` (client-free facts over recorded
+samples) and `watch_update_progress` (the transport wrapper) live in
+`core/ota.py` — all unit-tested without a broker.
 
 ### Raw bridge requests: the escape hatch (v0.14.0)
 

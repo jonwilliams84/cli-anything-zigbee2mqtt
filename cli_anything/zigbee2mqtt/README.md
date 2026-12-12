@@ -51,6 +51,8 @@ cli-anything-zigbee2mqtt ota check 'Radiator - Master Bedroom'
 cli-anything-zigbee2mqtt --json ota check --all --with-update   # network firmware sweep
 cli-anything-zigbee2mqtt ota update 'Radiator - Master Bedroom'
 cli-anything-zigbee2mqtt ota unschedule 'Radiator - Master Bedroom'
+# watch a running (or scheduled) firmware roll live (v0.18.0):
+cli-anything-zigbee2mqtt ota progress 'Radiator - Master Bedroom' --duration 600
 
 # Introspect + reachability (all read the retained topics, no device wake-up)
 cli-anything-zigbee2mqtt device exposes 'Lounge Lamp' --settable
@@ -111,7 +113,7 @@ cli-anything-zigbee2mqtt converter remove my-override.js
 | `device` | list / find / show / rename / remove / configure / interview / options / set / get / state / watch / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen |
 | `group` | list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt |
 | `scene` | list / store / recall / add / rename / remove / remove-all (Zigbee scenes on a device or group) |
-| `ota` | check / update / schedule / unschedule (`check --all` sweeps the network) |
+| `ota` | check / update / schedule / unschedule / progress (`check --all` sweeps the network; `progress` (v0.18.0) streams a running or scheduled update live from the device state topic) |
 | `network` | permit-join / map / topology / touchlink-* / coordinator-check / backup / stats — plus `watch-join` / `await-join` (v0.16.0): stream or block for the join events of the pairing workflow; `topology` (v0.17.0): weak links, isolated nodes and mesh depth from a fresh networkmap |
 | `converter` | list / show / add / remove (external_converters via kubectl) |
 | `config` | show / save |

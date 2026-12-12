@@ -1,7 +1,12 @@
-"""OTA firmware update commands."""
+"""OTA firmware update commands (check / update / abort / schedule /
+unschedule, whole-network sweep, and live progress watching over the
+device state topic)."""
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from typing import Optional
 
 from cli_anything.zigbee2mqtt.core.mqtt_client import BridgeClient
@@ -34,8 +39,8 @@ def update(
     support depends on the firmware source.
 
     Updates can take many minutes — default timeout is 10 minutes. Use
-    `bridge watch-events` in another shell to see progress. A running
-    update can be backed out with :func:`abort`.
+    ``ota progress`` (`watch_update_progress`) in another shell to see
+    progress. A running update can be backed out with :func:`abort`.
     """
     topic = "device/ota_update/update" + ("/downgrade" if downgrade else "")
     return client.request(topic, payload={"id": id_}, timeout=timeout)
@@ -180,3 +185,205 @@ def summarize_check(rows: list[dict]) -> dict:
     out = {"total": len(rows)}
     out.update(counts)
     return out
+
+
+# ───────────────────────────────────── OTA progress monitoring (v0.18.0) ───
+
+
+def _num(value) -> Optional[float]:
+    """Progress / seconds-remaining arrive as int, float or numeric string."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _version_str(value) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        s = str(value)
+    except Exception:  # pragma: no cover - str() rarely fails
+        return None
+    return s or None
+
+
+def _extract_from_object(upd: dict) -> Optional[dict]:
+    info = {
+        "state": _version_str(upd.get("state")),
+        "progress": _num(upd.get("progress")),
+        "remaining": _num(upd.get("remaining")),
+        "installed_version": _version_str(upd.get("installed_version")),
+        "latest_version": _version_str(upd.get("latest_version")),
+    }
+    if not any(
+        [
+            info["state"],
+            info["progress"] is not None,
+            info["installed_version"],
+            info["latest_version"],
+        ]
+    ):
+        return None
+    return info
+
+
+def extract_update(state) -> Optional[dict]:
+    """Pull the OTA block out of a device-state payload (client-free).
+
+    z2m publishes the update status on the device's state topic
+    ``<base>/<friendly_name>`` — modern layouts carry an ``update``
+    object (``{"state": "updating", "progress": 45.2, "remaining": 110}``,
+    plus ``installed_version`` / ``latest_version`` when relevant), legacy
+    layouts carry flat ``update_state`` / ``update_progress`` /
+    ``update_installed_version`` / ``update_latest_version`` keys.
+    Both reduce to the same row shape::
+
+        {
+          "state": "updating" | "idle" | "available" | "checking" | "error" | ...
+          "progress": float | None,      # percent
+          "remaining": float | None,     # seconds left
+          "installed_version": str | None,
+          "latest_version": str | None,
+        }
+
+    Returns ``None`` when the payload carries no update information at all
+    (an ordinary on/off / temperature publish, for example), so watchers
+    can skip noise.
+    """
+    if not isinstance(state, dict):
+        return None
+    upd = state.get("update")
+    if isinstance(upd, dict):
+        return _extract_from_object(upd)
+    legacy_state = _version_str(state.get("update_state"))
+    legacy_progress = _num(state.get("update_progress"))
+    if (
+        legacy_state
+        or legacy_progress is not None
+        or _version_str(state.get("update_installed_version"))
+        or _version_str(state.get("update_latest_version"))
+    ):
+        return {
+            "state": legacy_state,
+            "progress": legacy_progress,
+            "remaining": None,
+            "installed_version": _version_str(state.get("update_installed_version")),
+            "latest_version": _version_str(state.get("update_latest_version")),
+        }
+    return None
+
+
+def summarize_progress(rows: list[dict]) -> dict:
+    """Collapse a :func:`watch_update_progress` sample list into facts.
+
+    Client-free — works on recorded samples as well as a live watch::
+
+        {
+          "samples": 5,
+          "states": {"updating": 3, "idle": 2},
+          "first_state": "updating", "last_state": "idle",
+          "max_progress": 100.0, "current_progress": None,
+          "completed": True,   # updating → a final (non-updating) state seen
+          "still_updating": False,
+        }
+    """
+    counts: dict[str, int] = {}
+    for r in rows:
+        s = r.get("state") or "unknown"
+        counts[s] = counts.get(s, 0) + 1
+    progress = [
+        r["progress"]
+        for r in rows
+        if isinstance(r.get("progress"), (int, float)) and not isinstance(r.get("progress"), bool)
+    ]
+    last_state = rows[-1].get("state") if rows else None
+    had_updating = any(r.get("state") == "updating" for r in rows)
+    return {
+        "samples": len(rows),
+        "states": counts,
+        "first_state": rows[0].get("state") if rows else None,
+        "last_state": last_state,
+        "max_progress": max(progress) if progress else None,
+        "current_progress": progress[-1] if progress else None,
+        "completed": had_updating and last_state is not None and last_state != "updating",
+        "still_updating": last_state == "updating" or (had_updating and last_state is None),
+    }
+
+
+def watch_update_progress(
+    client: BridgeClient,
+    device: str,
+    *,
+    duration: float = 300.0,
+    trigger: bool = True,
+    stop_on_completion: bool = True,
+    on_sample=None,
+) -> list[dict]:
+    """Watch a device's OTA progress by tailing its state topic.
+
+    Subscribes to ``<base>/<device>``, publishes a ``{"update": ""}`` get
+    request to ``<base>/<device>/get`` (unless *trigger* is off) so z2m
+    emits a fresh reading immediately, then keeps the subscription for
+    *duration* seconds — ``duration=0`` is a valid instant window.
+
+    Every state payload that carries update information becomes a sample
+    row (same shape as :func:`extract_update`, plus ``seq`` counting from
+    1); other state publishes are skipped. With *stop_on_completion*
+    (default) the watch ends early as soon as a state that followed
+    ``updating`` is observed — the update finished or failed — instead of
+    burning the whole window.
+
+    *on_sample*, when given, is called with each row as it lands (text
+    mode uses this to stream progress live). ``KeyboardInterrupt`` returns
+    whatever was collected so far.
+    """
+    if not device:
+        raise ValueError("device is required (friendly_name or ieee_address)")
+    topic = f"{client.base_topic}/{device}"
+    rows: list[dict] = []
+    seen_updating = False
+
+    def _cb(_t, payload):
+        nonlocal seen_updating
+        try:
+            state = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        info = extract_update(state)
+        if not info:
+            return
+        row = dict(info)
+        row["seq"] = len(rows) + 1
+        rows.append(row)
+        if info.get("state") == "updating":
+            seen_updating = True
+        if on_sample is not None:
+            on_sample(row)
+
+    client.subscribe(topic, _cb)
+    if trigger:
+        try:
+            client.publish(f"{topic}/get", json.dumps({"update": ""}))
+        except Exception as exc:  # noqa: BLE001 - trigger failure must not kill the watch
+            logging.getLogger(__name__).debug("update-property get trigger failed: %s", exc)
+    end = (time.time() + duration) if duration is not None else None
+    try:
+        while end is None or time.time() < end:
+            if (
+                stop_on_completion
+                and seen_updating
+                and rows
+                and rows[-1].get("state")
+                not in (
+                    "updating",
+                    None,
+                )
+            ):
+                break
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    return rows
