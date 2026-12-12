@@ -2,6 +2,65 @@
 
 All notable changes to this project are documented here.
 
+## [0.18.0] — 2026-12-12
+
+- **OTA progress watching (`ota progress`)**: `ota check` finds the update
+  and `ota update` flashes it — but the update itself ran blind. The
+  request/response round trip blocks for up to ten minutes with zero
+  feedback (the docstring's remedy was "use `bridge watch-events` in
+  another shell"), a `ota schedule` roll starts whenever the device next
+  checks in (hours later, for battery devices), and the only observable of
+  the whole affair was a raw state topic. This release gives the roll eyes:
+  `ota progress <device> [--duration S]`.
+  - z2m publishes OTA status as the `update` property of the device's
+    state topic — `updating` with percent and seconds remaining, then a
+    final state (`idle` / `error` / ...) when the roll ends. The command
+    subscribes to `<base>/<device>`, streams every state publish that
+    carries update information as a sample row, and exits when the update
+    leaves `updating` (completion or failure) or when `--duration`
+    elapses (default 300 s; `0` is a valid instant window). Ordinary
+    on/off / temperature publishes in between are filtered out.
+  - A first reading is forced by publishing `{"update": ""}` to
+    `<base>/<device>/get` — `--no-trigger` skips it.
+    `--no-stop-on-completion` keeps the whole window open (e.g. to see the
+    device re-announce after the flash).
+  - Both z2m payload layouts reduce to the same row: the modern `update`
+    object and the legacy flat `update_state` / `update_progress` /
+    `update_installed_version` / `update_latest_version` keys. Rows are
+    `{state, progress, remaining, installed_version, latest_version, seq}`.
+  - Text mode streams each sample live (`[2] updating 45.2% 110s left`),
+    so a long transfer is visible as it happens, then a one-line summary
+    (`3 sample(s), last 'idle' 100%, update completed`). `--json` is a
+    pure sample list, gate-scriptable like every other command; a window
+    with no update activity prints a hint ("no update activity observed")
+    instead of failing, so catching a *scheduled* roll that has not
+    started yet is not an error.
+  - Why it matters: the workflow is now `ota check --all` (or
+    `ota update --downgrade`) → `ota update` in one shell →
+    `ota progress` in another — percent, seconds left and the completion
+    moment without jq gymnastics — and for
+    a scheduled battery device, one `ota progress` window simply waits for
+    the device to wake up and roll. `ota update` and `ota schedule` are
+    unchanged — same requests, same responses — so existing scripts keep
+    working.
+- Core functions in `core/ota.py`, all unit-tested without a broker:
+  `extract_update` (client-free normalization, dual payload layout),
+  `summarize_progress` (client-free facts over recorded samples:
+  states tally, first/last state, max/current progress, `completed` /
+  `still_updating`), and the transport wrapper `watch_update_progress`
+  behind the command (with an `on_sample` hook the CLI uses for live
+  streaming).
+- 36 new tests (24 unit + 12 E2E/workflow); total suite 1345 passed,
+  coverage 97.06% (gate green). New tests: `test_core.py` —
+  `TestExtractUpdate`, `TestSummarizeProgress`, `TestWatchUpdateProgress`;
+  `test_full_e2e.py` — `TestOtaProgressCommand` (live text streaming /
+  JSON shape / trigger + `--no-trigger` / subscription topic / noise
+  filtering / legacy payload shape / completion + still-updating summaries
+  / no-activity hint / empty-name abort) and `TestOtaProgressWorkflows`
+  (`ota check --all` → progress watch, `ota schedule` → progress until
+  completion). Documentation updated in README.md, the package README,
+  both SKILL.md copies, TEST.md and CLAUDE.md.
+
 ## [0.17.0] — 2026-12-04
 
 - **Mesh topology analysis (`network topology`)**: `network stats` (v0.12.0)

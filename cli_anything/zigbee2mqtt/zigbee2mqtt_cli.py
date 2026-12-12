@@ -2170,6 +2170,90 @@ def ota_unschedule(ctx, id_or_name):
             _abort(str(exc))
 
 
+def _format_progress_row(row: dict) -> str:
+    state = row.get("state") or "unknown"
+    bits = [f"[{row['seq']}] {state}"]
+    if row.get("progress") is not None:
+        bits.append(f"{row['progress']:g}%")
+    if row.get("remaining") is not None:
+        bits.append(f"{row['remaining']:g}s left")
+    versions = []
+    if row.get("installed_version"):
+        versions.append(f"installed {row['installed_version']}")
+    if row.get("latest_version"):
+        versions.append(f"latest {row['latest_version']}")
+    if versions:
+        bits.append(" — ".join(versions))
+    return " ".join(bits)
+
+
+@ota.command("progress")
+@click.argument("id_or_name")
+@click.option(
+    "--duration",
+    default=300.0,
+    type=float,
+    help="Seconds to watch the device's state topic (default 300).",
+)
+@click.option(
+    "--no-trigger",
+    is_flag=True,
+    default=False,
+    help="Do not publish a get request for the update property first.",
+)
+@click.option(
+    "--no-stop-on-completion",
+    is_flag=True,
+    default=False,
+    help="Keep watching for the full duration even after the update leaves 'updating'.",
+)
+@click.pass_context
+def ota_progress(ctx, id_or_name, duration, no_trigger, no_stop_on_completion):
+    """Watch an OTA update's progress live (from the device state topic).
+
+    z2m reports firmware progress as the ``update`` property of the
+    device's retained state (``updating`` with percent / seconds remaining,
+    then a final state when done) — so OTA runs streamed from a second
+    shell while :command:`ota update` blocks, or after an ``ota schedule``
+    whenever the device checks in. Exits when the update leaves ``updating``
+    (or at the end of --duration, whichever is first); the JSON form is a
+    pure list of samples, one per state publish.
+    """
+    as_json = bool(ctx.obj.get("as_json"))
+    with make_client(ctx) as c:
+        try:
+            on_sample = None if as_json else lambda row: click.echo(_format_progress_row(row))
+            rows = ota_core.watch_update_progress(
+                c,
+                id_or_name,
+                duration=duration,
+                trigger=not no_trigger,
+                stop_on_completion=not no_stop_on_completion,
+                on_sample=on_sample,
+            )
+        except ValueError as exc:
+            _abort(str(exc))
+            return
+        emit(ctx, rows)
+        if not as_json:
+            summary = ota_core.summarize_progress(rows)
+            if not rows:
+                click.echo(
+                    "no update activity observed on the state topic "
+                    "(is an OTA update running or scheduled?)"
+                )
+            else:
+                last = rows[-1]
+                bits = [f"{summary['samples']} sample(s)", f"last '{last.get('state')}'"]
+                if summary["current_progress"] is not None:
+                    bits.append(f"{summary['current_progress']:g}%")
+                if summary["completed"]:
+                    bits.append("update completed")
+                elif summary["still_updating"]:
+                    bits.append("still updating")
+                click.echo(", ".join(bits))
+
+
 # ──────────────────────────────────────────────────────── network admin
 
 

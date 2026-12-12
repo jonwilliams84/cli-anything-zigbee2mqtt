@@ -5689,3 +5689,162 @@ class TestTopologyWorkflow:
             analyzed_names = {n["name"] for n in data["nodes"]}
             raw_names = {n.get("friendly_name") or n["name"] for n in nodes_raw}
             assert analyzed_names == raw_names
+
+
+# ── OTA progress watching (v0.18.0) ─────────────────────────────────────────
+
+
+class FakeOtaProgressClient(FakeBridgeClient):
+    """FakeBridgeClient whose subscribe() replays canned state publishes."""
+
+    def __init__(self, **overrides):
+        super().__init__(**overrides)
+        self._messages: list[tuple[str, str]] = []
+        self.subscribed: list[str] = []
+
+    def add_state(self, name, payload):
+        body = payload if isinstance(payload, str) else json.dumps(payload)
+        self._messages.append((f"zigbee2mqtt/{name}", body))
+
+    def subscribe(self, filter_, callback):
+        self.subscribed.append(filter_)
+        for topic, payload in list(self._messages):
+            callback(topic, payload)
+
+
+def _invoke_ota(client, args):
+    with patch(
+        "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+        lambda ctx: client,
+    ):
+        return _runner().invoke(cli, ["--mqtt-host", "x", *args])
+
+
+class TestOtaProgressCommand:
+    UPDATING = {"update": {"state": "updating", "progress": 45.2, "remaining": 110}}
+    DONE = {"update": {"state": "idle", "progress": 100.0}}
+
+    def test_text_streams_live_and_summarizes(self, fake_client):
+        client = FakeOtaProgressClient()
+        client.add_state("lamp", self.UPDATING)
+        client.add_state("lamp", self.DONE)
+        result = _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        assert "[1] updating 45.2% 110s left" in result.output
+        assert "[2] idle 100%" in result.output
+        assert "2 sample(s)" in result.output
+        assert "update completed" in result.output
+
+    def test_json_output_is_pure_sample_list(self, fake_client):
+        client = FakeOtaProgressClient()
+        client.add_state("lamp", self.UPDATING)
+        client.add_state("lamp", self.DONE)
+        result = _invoke_ota(client, ["--json", "ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert isinstance(rows, list)
+        assert [r["seq"] for r in rows] == [1, 2]
+        assert rows[0]["state"] == "updating"
+        assert rows[0]["progress"] == 45.2
+        assert rows[0]["remaining"] == 110
+
+    def test_subscribes_to_device_state_topic(self, fake_client):
+        client = FakeOtaProgressClient()
+        _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1"])
+        assert client.subscribed == ["zigbee2mqtt/lamp"]
+
+    def test_triggers_fresh_get_and_no_trigger_option(self, fake_client):
+        client = FakeOtaProgressClient()
+        _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1"])
+        assert client.published == [("zigbee2mqtt/lamp/get", '{"update": ""}')]
+        client = FakeOtaProgressClient()
+        _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1", "--no-trigger"])
+        assert client.published == []
+
+    def test_no_activity_message(self, fake_client):
+        client = FakeOtaProgressClient()
+        result = _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        assert "no update activity observed" in result.output
+
+    def test_ordinary_state_publishes_are_noise(self, fake_client):
+        client = FakeOtaProgressClient()
+        client.add_state("lamp", {"state": "ON", "brightness": 255})
+        client.add_state("lamp", self.UPDATING)
+        client.add_state("lamp", {"temperature": 21.2})
+        result = _invoke_ota(client, ["--json", "ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert len(rows) == 1
+        assert rows[0]["state"] == "updating"
+
+    def test_still_updating_summary_without_completion(self, fake_client):
+        client = FakeOtaProgressClient()
+        client.add_state("lamp", self.UPDATING)
+        result = _invoke_ota(client, ["ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        assert "still updating" in result.output
+
+    def test_legacy_state_payload_shape(self, fake_client):
+        client = FakeOtaProgressClient()
+        client.add_state("lamp", {"update_state": "updating", "update_progress": 12})
+        result = _invoke_ota(client, ["--json", "ota", "progress", "lamp", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert rows[0]["state"] == "updating"
+        assert rows[0]["progress"] == 12.0
+
+    def test_empty_device_name_aborts(self, fake_client):
+        result = _invoke_ota(FakeOtaProgressClient(), ["ota", "progress", ""])
+        assert result.exit_code == 1, result.output
+        assert "device is required" in result.output
+
+
+@patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: FakeBridgeClient())
+class TestOtaProgressWorkflows:
+    def test_check_all_finds_update_then_progress_watches_roll(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        sweep_devices = '[{"friendly_name": "lamp1", "ieee_address": "0x1", "type": "EndDevice"}]'
+        client = FakeOtaProgressClient()
+        client.set_retained("zigbee2mqtt/bridge/devices", sweep_devices)
+        client.set_response(
+            "device/ota_update/check", {"status": "ok", "data": {"update_available": True}}
+        )
+        sweepr = _invoke_ota(client, ["--json", "ota", "check", "--all"])
+        assert sweepr.exit_code == 0, sweepr.output
+        rows = json.loads(sweepr.output)
+        assert rows[0]["status"] == "update_available"
+        # the device now reports a running update: the progress watch sees it
+        client.add_state("lamp1", {"update": {"state": "updating", "progress": 60.0}})
+        result = _invoke_ota(client, ["--json", "ota", "progress", "lamp1", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        samples = json.loads(result.output)
+        assert samples[0]["state"] == "updating"
+        assert samples[0]["progress"] == 60.0
+        # and the client-free summarizer agrees with the streamed rows
+        summary = ota_core.summarize_progress(samples)
+        assert summary["still_updating"] is True
+        assert summary["current_progress"] == 60.0
+
+    def test_schedule_then_progress_until_completion(self):
+        client = FakeOtaProgressClient()
+        client.set_response("device/ota_update/schedule", {"status": "ok"})
+        sched = _invoke_ota(client, ["ota", "schedule", "lamp1"])
+        assert sched.exit_code == 0, sched.output
+        assert ("device/ota_update/schedule", {"id": "lamp1"}) in client.requests
+        # later the device wakes up, applies the roll and reports done
+        client.add_state(
+            "lamp1", {"update": {"state": "updating", "progress": 33.3, "remaining": 40}}
+        )
+        client.add_state("lamp1", {"update": {"state": "idle", "progress": 100.0}})
+        result = _invoke_ota(client, ["ota", "progress", "lamp1", "--duration", "0.1"])
+        assert result.exit_code == 0, result.output
+        assert "update completed" in result.output
+        assert "[1] updating 33.3% 40s left" in result.output
+
+    def test_ota_update_docstring_points_at_progress(self):
+        # the blocked `ota update` now has a typed companion to watch it
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        assert "progress" in ota_core.update.__doc__

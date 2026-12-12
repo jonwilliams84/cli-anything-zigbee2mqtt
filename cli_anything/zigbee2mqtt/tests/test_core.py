@@ -5246,3 +5246,298 @@ class _MapFake:
 
     def __exit__(self, *exc):
         return False
+
+
+# ── OTA progress monitoring (v0.18.0) ───────────────────────────────────────
+
+
+class FakeWatchClient:
+    """BridgeClient-shaped fake for state-topic watchers.
+
+    subscribe() replays canned ``<topic>`` publishes immediately, so a
+    ``duration=0``/tiny watch sees the whole history synchronously.
+    """
+
+    base_topic = "zigbee2mqtt"
+
+    def __init__(self):
+        self._messages: list[tuple[str, str]] = []
+        self.subscribed: list[str] = []
+        self.published: list[tuple[str, object, bool]] = []
+
+    def add_state(self, name, payload):
+        if isinstance(payload, str):
+            self._messages.append((f"zigbee2mqtt/{name}", payload))
+        else:
+            self._messages.append((f"zigbee2mqtt/{name}", json.dumps(payload)))
+
+    def subscribe(self, filter_, callback):
+        self.subscribed.append(filter_)
+        for topic, payload in list(self._messages):
+            callback(topic, payload)
+
+    def publish(self, topic, payload, *, retain=False, qos=0):
+        self.published.append((topic, payload, retain))
+        return 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestExtractUpdate:
+    def test_modern_object_full(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        info = ota_core.extract_update(
+            {"update": {"state": "updating", "progress": 45.2, "remaining": 110}}
+        )
+        if info["state"] != "updating":
+            raise AssertionError(f"expected state 'updating', got {info['state']!r}")
+        if info["progress"] != 45.2:
+            raise AssertionError(f"expected progress 45.2, got {info['progress']!r}")
+        if info["remaining"] != 110:
+            raise AssertionError(f"expected remaining 110, got {info['remaining']!r}")
+
+    def test_modern_object_with_versions(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        info = ota_core.extract_update(
+            {"update": {"installed_version": "1.0.0", "latest_version": "2.0.0", "state": "idle"}}
+        )
+        if info["installed_version"] != "1.0.0":
+            raise AssertionError(f"expected installed 1.0.0, got {info['installed_version']!r}")
+        if info["latest_version"] != "2.0.0":
+            raise AssertionError(f"expected latest 2.0.0, got {info['latest_version']!r}")
+
+    def test_legacy_flat_keys(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        info = ota_core.extract_update({"update_state": "updating", "update_progress": 32})
+        if info["state"] != "updating":
+            raise AssertionError(f"expected state 'updating', got {info['state']!r}")
+        if info["progress"] != 32.0:
+            raise AssertionError(f"expected progress 32.0, got {info['progress']!r}")
+        if info["remaining"] is not None:
+            raise AssertionError(f"expected remaining None, got {info['remaining']!r}")
+
+    def test_legacy_versions(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        info = ota_core.extract_update(
+            {"update_installed_version": "1.0.0", "update_latest_version": "2.0.0"}
+        )
+        if info["state"] is not None or info["progress"] is not None:
+            raise AssertionError(f"expected empty state/progress, got {info!r}")
+        if info["installed_version"] != "1.0.0":
+            raise AssertionError(f"expected installed 1.0.0, got {info['installed_version']!r}")
+        if info["latest_version"] != "2.0.0":
+            raise AssertionError(f"expected latest 2.0.0, got {info['latest_version']!r}")
+
+    def test_no_update_info_returns_none(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        for payload in ({"state": "ON"}, {"brightness": 120}, {"update": ""}, "lamp", None, 42):
+            if ota_core.extract_update(payload) is not None:
+                raise AssertionError(f"expected None for {payload!r}")
+
+    def test_update_field_not_dict_falls_back_legacy(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        if ota_core.extract_update({"update": "unknown", "update_state": "idle"})["state"] != (
+            "idle"
+        ):
+            raise AssertionError("expected legacy fallback to win")
+
+    def test_numeric_progress_coercion(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        info = ota_core.extract_update({"update": {"state": "updating", "progress": "87.5"}})
+        if info["progress"] != 87.5:
+            raise AssertionError(f"expected 87.5, got {info['progress']!r}")
+
+    def test_empty_object_is_none(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        if ota_core.extract_update({"update": {}}) is not None:
+            raise AssertionError("expected None for an empty update object")
+
+
+class TestSummarizeProgress:
+    ROWS = [
+        {"state": "updating", "progress": 10.0},
+        {"state": "updating", "progress": 45.2},
+        {"state": "updating", "progress": 90.0},
+        {"state": "idle", "progress": None},
+    ]
+
+    def test_counts_and_bounds(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress(self.ROWS)
+        if s["samples"] != 4:
+            raise AssertionError(f"expected 4 samples, got {s['samples']}")
+        if s["states"] != {"updating": 3, "idle": 1}:
+            raise AssertionError(f"unexpected states {s['states']!r}")
+        if s["first_state"] != "updating" or s["last_state"] != "idle":
+            raise AssertionError(f"unexpected states {s['first_state']}→{s['last_state']}")
+        if s["max_progress"] != 90.0:
+            raise AssertionError(f"expected max 90.0, got {s['max_progress']!r}")
+        if s["current_progress"] != 90.0:
+            raise AssertionError(f"expected current 90.0, got {s['current_progress']!r}")
+
+    def test_completed_transition(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress(self.ROWS)
+        if not s["completed"]:
+            raise AssertionError("expected completed True after updating→idle")
+        if s["still_updating"]:
+            raise AssertionError("expected still_updating False")
+
+    def test_still_updating_when_ends_on_updating(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress(self.ROWS[:3])
+        if not s["still_updating"]:
+            raise AssertionError("expected still_updating True")
+        if s["completed"]:
+            raise AssertionError("expected completed False")
+
+    def test_never_updating_never_completed(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress([{"state": "idle"}, {"state": "available"}])
+        if s["completed"] or s["still_updating"]:
+            raise AssertionError(f"unexpected flags {s!r}")
+
+    def test_empty_rows(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress([])
+        if s["samples"] != 0 or s["states"] != {}:
+            raise AssertionError(f"expected empty summary, got {s!r}")
+        if s["last_state"] is not None or s["max_progress"] is not None:
+            raise AssertionError(f"expected Nones, got {s!r}")
+
+    def test_unknown_state_counts(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        s = ota_core.summarize_progress([{"state": None, "progress": 5.0}])
+        if s["states"] != {"unknown": 1}:
+            raise AssertionError(f"expected unknown bucket, got {s['states']!r}")
+
+
+class TestWatchUpdateProgress:
+    def test_collects_samples_from_state_topic(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 10.0}})
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 55.5}})
+        client.add_state("lamp", {"update": {"state": "idle", "progress": 100.0}})
+        rows = ota_core.watch_update_progress(client, "lamp", duration=0.1)
+        if [r["state"] for r in rows] != ["updating", "updating", "idle"]:
+            raise AssertionError(f"unexpected rows {rows!r}")
+        if [r["seq"] for r in rows] != [1, 2, 3]:
+            raise AssertionError(f"unexpected seq {rows!r}")
+
+    def test_skips_ordinary_state_publishes(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"state": "ON", "brightness": 255})
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 40.0}})
+        client.add_state("lamp", {"temperature": 21.2})
+        rows = ota_core.watch_update_progress(client, "lamp", duration=0.1)
+        if len(rows) != 1 or rows[0]["progress"] != 40.0:
+            raise AssertionError(f"expected one sample, got {rows!r}")
+
+    def test_trigger_publishes_get_request(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        ota_core.watch_update_progress(client, "lamp", duration=0.1)
+        if client.subscribed != ["zigbee2mqtt/lamp"]:
+            raise AssertionError(f"unexpected subscription {client.subscribed!r}")
+        if client.published != [("zigbee2mqtt/lamp/get", '{"update": ""}', False)]:
+            raise AssertionError(f"unexpected publish {client.published!r}")
+
+    def test_no_trigger_skips_get(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        ota_core.watch_update_progress(client, "lamp", duration=0.1, trigger=False)
+        if client.published:
+            raise AssertionError(f"unexpected publish {client.published!r}")
+
+    def test_stop_on_completion_ends_early(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        import time as _time
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 95.0}})
+        client.add_state("lamp", {"update": {"state": "idle", "progress": 100.0}})
+        start = _time.monotonic()
+        rows = ota_core.watch_update_progress(client, "lamp", duration=5.0)
+        elapsed = _time.monotonic() - start
+        if elapsed > 3.0:
+            raise AssertionError(f"watch did not stop early ({elapsed:.1f}s)")
+        if len(rows) != 2:
+            raise AssertionError(f"expected 2 samples, got {len(rows)}")
+
+    def test_no_stop_waits_full_window(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 5.0}})
+        client.add_state("lamp", {"update": {"state": "idle"}})
+        rows = ota_core.watch_update_progress(
+            client, "lamp", duration=0.1, stop_on_completion=False
+        )
+        if len(rows) != 2:
+            raise AssertionError(f"expected both samples, got {len(rows)}")
+
+    def test_duration_zero_is_an_instant_window(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 1.0}})
+        rows = ota_core.watch_update_progress(client, "lamp", duration=0)
+        if len(rows) != 1:
+            raise AssertionError(f"expected the retained sample, got {rows!r}")
+
+    def test_empty_device_name_raises(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        try:
+            ota_core.watch_update_progress(FakeWatchClient(), "", duration=0)
+        except ValueError as exc:
+            if "device is required" not in str(exc):
+                raise AssertionError(f"unexpected message {exc}")
+        else:
+            raise AssertionError("expected ValueError")
+
+    def test_on_sample_streams_live(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", {"update": {"state": "updating", "progress": 20.0}})
+        client.add_state("lamp", {"update": {"state": "idle"}})
+        seen: list[dict] = []
+        ota_core.watch_update_progress(client, "lamp", duration=0.1, on_sample=seen.append)
+        if len(seen) != 2 or seen[1]["state"] != "idle":
+            raise AssertionError(f"unexpected streamed samples {seen!r}")
+
+    def test_malformed_state_payload_is_skipped(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = FakeWatchClient()
+        client.add_state("lamp", "not json {{{")
+        client.add_state("lamp", {"update": {"state": "idle"}})
+        rows = ota_core.watch_update_progress(client, "lamp", duration=0.1)
+        if len(rows) != 1:
+            raise AssertionError(f"expected only the valid sample, got {rows!r}")

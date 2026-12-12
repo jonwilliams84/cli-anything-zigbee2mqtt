@@ -20,14 +20,40 @@ This is exactly the CI gate; it must exit 0 before merge.
 
 | File | What it covers |
 |---|---|
-| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash**), groups, scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep incl. `--downgrade`**), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
-| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement) |
+| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash**), groups, scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep incl. `--downgrade` + OTA progress watching (v0.18.0)**: `extract_update` / `summarize_progress` / `watch_update_progress`), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
+| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement), v0.18.0 `ota progress` tests + workflow tests (`ota check --all` → progress watch, `ota schedule` → progress until completion) |
 | `test_cli_helpers.py` | CLI helper functions (`emit`, `_print_table`, `_parse_kv_fields`, …) |
 | `test_refine.py` | The v0.2.0 refine pass: bindings, generate-converter, configure-reporting, install codes, extensions, group options |
 | `test_coverage_boost.py` / `test_coverage_boost2.py` | Branch coverage for watch callbacks, malformed payloads, k8s backend |
 | `test_refine2.py` | Second refine pass: interactive REPL loop E2E (banner, exit/quit/help, command dispatch, unknown-command and exception handling, EOF/Ctrl-C, bare-invocation fallback), ReplSkin banner/prompt/session factory (incl. ImportError fallbacks), CLI argument error paths (invalid JSON, missing keys, clobber guard, unknown cluster/extension, MqttError propagation), core branches (log-level get/set, device disable/enable/last_seen, flatten edge cases, extension save validation, converter ls parsing, env overrides, BridgeClient payload coercion + missing-paho guard) |
 | `test_repl_skin.py` | REPL prompt/parsing helpers |
 | `test_b101_regression.py`, `test_b105_regression.py`, `test_security_regression.py` | Regression locks: no `time.time()` misuse, shell-safety, callback exceptions logged |
+
+## Latest run (refine pass 11 / v0.18.0, 2026-12-12)
+
+- **1345 passed, 0 failed** (36 new: 24 unit + 12 E2E/workflow)
+- Coverage: gate green (`--cov-fail-under=80`), 97.06% total
+- `ruff check` / `ruff format --check` / `bandit -ll`: clean
+- New in this run: **OTA progress watching** — `ota progress <device>
+  [--duration S] [--no-trigger] [--no-stop-on-completion]` streams the
+  `update` property of the device state topic live (sample rows: `state`,
+  `progress`, `remaining`, `installed_version` / `latest_version`, `seq`),
+  so a ten-minute `ota update` run or an `ota schedule` roll whenever the
+  device wakes up is finally observable from the CLI. Both z2m payload
+  layouts (modern `update` object, legacy flat `update_state` /
+  `update_progress` keys) normalize to the same row; ordinary state
+  publishes are filtered out; a `{"update": ""}` get to `<base>/<device>/get`
+  forces a first reading; the watch ends when the update leaves `updating`
+  (completion or failure) or at the window end. Core functions
+  `extract_update` / `summarize_progress` / `watch_update_progress` in
+  `core/ota.py` are client-free and unit-tested without a broker. New tests:
+  `test_core.py` — `TestExtractUpdate`, `TestSummarizeProgress`,
+  `TestWatchUpdateProgress`; `test_full_e2e.py` — `TestOtaProgressCommand`
+  (live text streaming, JSON sample list, trigger/no-trigger, topic
+  subscription, noise filtering, legacy payload shape, still-updating
+  summary, no-activity hint, empty-name abort) and `TestOtaProgressWorkflows`
+  (`ota check --all` → progress watch, `ota schedule` → progress until
+  completion, docstring companion check).
 
 ## Latest run (refine pass 10 / v0.17.0, 2026-12-04)
 
