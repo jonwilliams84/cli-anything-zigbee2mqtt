@@ -2720,6 +2720,329 @@ class TestOtaCheckAll:
         assert ota_core.summarize_check([])["total"] == 0
 
 
+# ── ota update_all (network firmware roll, v0.19.0) ──────────────────────────
+
+
+class TestOtaUpdateAll:
+    """Unit tests for the batch firmware roll behind `ota update --all`."""
+
+    @staticmethod
+    def _device(name, *, ieee=None, type_="EndDevice", disabled=False):
+        return {
+            "friendly_name": name,
+            "ieee_address": ieee or f"0x{abs(hash(name)):016x}",
+            "type": type_,
+            "disabled": disabled,
+        }
+
+    @staticmethod
+    def _roll_client(devices, update_responses=None):
+        """Fake client: real sweep (check_all) + canned per-id update responses."""
+
+        class RollClient(FakeBridgeClientForBridge):
+            def __init__(self):
+                super().__init__()
+                self.update_calls = []
+                self.check_responses = {}
+
+            def set_check(self, id_, response):
+                self.check_responses[id_] = response
+
+            def request(self, path, payload=None, *, timeout=15.0):
+                if path in (
+                    "device/ota_update/check",
+                    "device/ota_update/check/downgrade",
+                ):
+                    return self.check_responses.get(
+                        payload["id"], {"status": "error", "error": "no canned check response"}
+                    )
+                return super().request(path, payload, timeout=timeout)
+
+            def set_response(self, path, response):  # matches base contract
+                self._responses[path] = response
+
+            def request_update(self, path, payload):  # helper for tests
+                resp = (update_responses or {}).get(payload["id"], {"status": "ok", "data": {}})
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+
+        client = RollClient()
+        client.set_retained("zigbee2mqtt/bridge/devices", json.dumps(devices))
+        return client
+
+    def test_flashes_only_devices_with_update(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client(
+            [
+                self._device("lamp1", ieee="0x1"),
+                self._device("fine", ieee="0x2"),
+            ]
+        )
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        client.set_check("0x2", {"status": "ok", "data": {"update_available": False}})
+
+        def fake_update(c, id_, *, timeout=600.0, downgrade=False):
+            client.update_calls.append((id_, downgrade))
+            return {"status": "ok", "data": {}}
+
+        with patch.object(ota_core, "update", side_effect=fake_update):
+            rows = ota_core.update_all(client)
+        if client.update_calls != [("0x1", False)]:
+            raise AssertionError(f"expected one flash of lamp1, got {client.update_calls!r}")
+        if [r["status"] for r in rows] != ["completed"]:
+            raise AssertionError(f"expected completed row, got {rows!r}")
+
+    def test_completed_row_carries_versions(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client([self._device("lamp1", ieee="0x1")])
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda *a, **k: {
+                "status": "ok",
+                "data": {"from": "1.0", "to": "2.0"},
+            },
+        ):
+            rows = ota_core.update_all(client)
+        row = rows[0]
+        if row["status"] != "completed":
+            raise AssertionError(f"expected completed, got {row!r}")
+        if row["detail"] != "from 1.0 → to 2.0":
+            raise AssertionError(f"unexpected detail {row['detail']!r}")
+        if row["data"] != {"from": "1.0", "to": "2.0"}:
+            raise AssertionError(f"unexpected data {row['data']!r}")
+
+    def test_completed_row_without_version_data(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client([self._device("lamp1", ieee="0x1")])
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda *a, **k: {"status": "ok", "data": "weird"},
+        ):
+            rows = ota_core.update_all(client)
+        row = rows[0]
+        if row["data"] is not None or row["detail"] != "update applied":
+            raise AssertionError(f"unexpected row {row!r}")
+
+    def test_timeout_becomes_running(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+        from cli_anything.zigbee2mqtt.core.mqtt_client import MqttError
+
+        client = self._roll_client([self._device("sleepy", ieee="0x1")])
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=MqttError("timed out waiting for response to device/ota_update/update"),
+        ):
+            rows = ota_core.update_all(client)
+        row = rows[0]
+        if row["status"] != "running":
+            raise AssertionError(f"expected running, got {row!r}")
+        if "ota progress sleepy" not in row["detail"]:
+            raise AssertionError(f"detail should point at ota progress, got {row['detail']!r}")
+
+    def test_error_becomes_failed_and_roll_continues(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+        from cli_anything.zigbee2mqtt.core.mqtt_client import MqttError
+
+        client = self._roll_client(
+            [
+                self._device("grumpy", ieee="0x1"),
+                self._device("fine", ieee="0x2"),
+            ]
+        )
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        client.set_check("0x2", {"status": "ok", "data": {"update_available": True}})
+
+        def fake_update(c, id_, *, timeout=600.0, downgrade=False):
+            if id_ == "0x1":
+                raise MqttError("device/ota_update/update: device went to sleep")
+            return {"status": "ok", "data": {}}
+
+        with patch.object(ota_core, "update", side_effect=fake_update):
+            rows = ota_core.update_all(client)
+        by_name = {r["friendly_name"]: r for r in rows}
+        if by_name["grumpy"]["status"] != "failed" or by_name["fine"]["status"] != "completed":
+            raise AssertionError(f"expected failed grumpy + completed fine, got {by_name!r}")
+        if "went to sleep" not in by_name["grumpy"]["detail"]:
+            raise AssertionError(f"error text should surface, got {by_name['grumpy']['detail']!r}")
+
+    def test_stop_on_failure_halts_roll(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+        from cli_anything.zigbee2mqtt.core.mqtt_client import MqttError
+
+        # 'aaa' sorts first in the sweep, so the failure lands before 'zzz'
+        client = self._roll_client(
+            [
+                self._device("aaa", ieee="0x1"),
+                self._device("zzz", ieee="0x2"),
+            ]
+        )
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        client.set_check("0x2", {"status": "ok", "data": {"update_available": True}})
+
+        def fake_update(c, id_, *, timeout=600.0, downgrade=False):
+            if id_ == "0x1":
+                raise MqttError("device/ota_update/update: refused")
+            return {"status": "ok", "data": {}}
+
+        with patch.object(ota_core, "update", side_effect=fake_update):
+            rows = ota_core.update_all(client, stop_on_failure=True)
+        if [r["friendly_name"] for r in rows] != ["aaa"]:
+            raise AssertionError(
+                f"roll should have halted after aaa, got {[r['friendly_name'] for r in rows]!r}"
+            )
+
+    def test_max_devices_caps_the_roll(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        names = ["d1", "d2", "d3"]
+        client = self._roll_client([self._device(n, ieee=f"0x{n}") for n in names])
+        for n in names:
+            client.set_check(f"0x{n}", {"status": "ok", "data": {"update_available": True}})
+
+        def fake_update(c, id_, *, timeout=600.0, downgrade=False):
+            return {"status": "ok", "data": {}}
+
+        with patch.object(ota_core, "update", side_effect=fake_update):
+            rows = ota_core.update_all(client, max_devices=2)
+        if len(rows) != 2:
+            raise AssertionError(f"expected 2 rows, got {len(rows)}")
+        if [r["friendly_name"] for r in rows] != ["d1", "d2"]:
+            raise AssertionError(f"wrong targets: {[r['friendly_name'] for r in rows]!r}")
+
+    def test_include_disabled_reaches_disabled_device(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        broken = self._device("broken", ieee="0xd", disabled=True)
+        client = self._roll_client([broken])
+        client.set_check("0xd", {"status": "ok", "data": {"update_available": True}})
+        seen = []
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda c, id_, **k: (
+                seen.append((id_, k["downgrade"])) or {"status": "ok", "data": {}}
+            ),
+        ):
+            ota_core.update_all(client, include_disabled=True)
+        if seen != [("0xd", False)]:
+            raise AssertionError(f"disabled device should be swept too, got {seen!r}")
+
+    def test_downgrade_uses_downgrade_topics(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        seen = []
+
+        class TrackingClient(FakeBridgeClientForBridge):
+            def request(self, path, payload=None, *, timeout=15.0):
+                seen.append(path)
+                if "check" in path:
+                    return {"status": "ok", "data": {"update_available": True}}
+                return {"status": "ok", "data": {}}
+
+        client = TrackingClient()
+        client.set_retained(
+            "zigbee2mqtt/bridge/devices", json.dumps([self._device("lamp1", ieee="0x1")])
+        )
+        rows = ota_core.update_all(client, downgrade=True)
+        if seen != [
+            "device/ota_update/check/downgrade",
+            "device/ota_update/update/downgrade",
+        ]:
+            raise AssertionError(f"expected downgrade topics, got {seen!r}")
+        if rows[0]["status"] != "completed":
+            raise AssertionError(f"expected completed, got {rows[0]!r}")
+
+    def test_callback_receives_start_and_final_row(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client([self._device("lamp1", ieee="0x1")])
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        events = []
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda *a, **k: {"status": "ok", "data": {}},
+        ):
+            rows = ota_core.update_all(client, on_device=events.append)
+        if len(events) != 2:
+            raise AssertionError(f"expected start+row events, got {events!r}")
+        if events[0] != {"event": "start", "device": "lamp1"}:
+            raise AssertionError(f"unexpected start event {events[0]!r}")
+        if events[1] is not rows[0]:
+            raise AssertionError("final event should be the finished row")
+
+    def test_no_targets_returns_empty(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client([self._device("fine", ieee="0x1")])
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": False}})
+        seen = []
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda *a, **k: seen.append(1) or {"status": "ok"},
+        ):
+            rows = ota_core.update_all(client)
+        if rows != [] or seen:
+            raise AssertionError(f"nothing should flash, got rows={rows!r} flashes={seen!r}")
+
+    def test_roll_skips_coordinator_and_respects_sweep_timeout(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        client = self._roll_client(
+            [
+                self._device("Coordinator", type_="Coordinator"),
+                self._device("lamp1", ieee="0x1"),
+            ]
+        )
+        client.set_check("0x1", {"status": "ok", "data": {"update_available": True}})
+        seen = []
+        with patch.object(
+            ota_core,
+            "update",
+            side_effect=lambda c, id_, **k: seen.append(k) or {"status": "ok", "data": {}},
+        ):
+            rows = ota_core.update_all(client, sweep_timeout=7.5)
+        if rows[0]["friendly_name"] != "lamp1":
+            raise AssertionError("coordinator must be skipped")
+        if client._responses:  # check_all must have received our sweep timeout
+            raise AssertionError(f"unexpected cached responses {client._responses!r}")
+        if seen and seen[0].get("timeout") != 600.0:
+            raise AssertionError(f"update timeout default expected, got {seen[0]!r}")
+
+    def test_summarize_update_all_counts(self):
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        rows = [
+            {"status": "completed"},
+            {"status": "completed"},
+            {"status": "running"},
+            {"status": "failed"},
+        ]
+        assert ota_core.summarize_update_all(rows) == {
+            "total": 4,
+            "completed": 2,
+            "running": 1,
+            "failed": 1,
+        }
+        assert ota_core.summarize_update_all([]) == {
+            "total": 0,
+            "completed": 0,
+            "running": 0,
+            "failed": 0,
+        }
+
+
 # ── battery audit (refine pass 4) ────────────────────────────────────────────
 
 

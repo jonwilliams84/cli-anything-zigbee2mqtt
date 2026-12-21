@@ -2,6 +2,65 @@
 
 All notable changes to this project are documented here.
 
+## [0.19.0] — 2026-12-21
+
+- **Fleet firmware roll (`ota update --all`)**: v0.12.0 added `ota check
+  --all` (who needs a flash) and `ota update` flashes one device at a
+  time. Patching a network therefore meant shell scripting — a jq filter
+  plus a loop, with zero record of what actually succeeded beyond each
+  line's exit status. This release wires the two ends together:
+  `ota update --all` sweeps the network (the same sweep as
+  `ota check --all`), then flashes every device with a pending update
+  **one after another**, and reports a per-device outcome.
+  - Devices update **in series** — a Zigbee network stays usable during a
+    flash, but two concurrent OTA transfers would saturate it — skipping
+    the coordinator and, like the sweep, disabled devices unless
+    `--include-disabled` is given.
+  - Each row records one of three outcomes: `completed` (z2m
+    acknowledged the roll, with device versions in `detail` when z2m
+    provides them), `running` (no completion response within `--timeout`
+    seconds — z2m holds the update response until the flash finishes, so a
+    timeout usually means the flash is *still going*; the row's detail
+    says so and names the `ota progress <device>` hand-off), or `failed`
+    (z2m refused explicitly — device asleep, gone, unsupported). One dead
+    battery sensor must not hold the whole fleet hostage, so the roll
+    moves past failures; `--stop-on-failure` overrides that for careful
+    runs.
+  - `--max N` spreads a large roll over several runs (nothing else about
+    the plan changes, so rerunning advances the same queue);
+    `--sweep-timeout` sizes the per-device check phase;
+    `ota update --all --downgrade` sweeps the downgrade index and flashes
+    latest-1 — identical flag semantics to the single-device rollback.
+  - Text mode streams the roll live (`→ flashing 'lamp1'…`, then
+    `✔ lamp1 — completed: 1.2 → 2.0` / `✘ sensor1 — failed: ...`) and
+    closes with a tally (`rolled 2 device(s): 1 completed, 0 running,
+    1 failed`). `--json` is a pure row list for gate scripts, like every
+    other command. The `--yes` confirmation still stands between you and
+    every device going offline at once; `ota check --all --with-update`
+    remains the dry-run.
+  - Why it matters: firmware maintenance is now a one-command, resumable,
+    auditable operation — check what the network needs (`ota check --all
+    --with-update`), roll it (`ota update --all [--max N]`), and watch
+    anything that timed out (`ota progress <device>`, v0.18.0) — with the
+    outcome of every device in one JSON document.
+- Core functions in `core/ota.py`, all unit-tested without a broker:
+  `update_all` (client-free plan building on top of `check_all` + serial
+  `update` calls, with an `on_device` hook the CLI uses to stream live
+  lines, `MqttError`-timeout classification into `running`, failure
+  tolerance, per-device rows) and `summarize_update_all` (client-free
+  outcome counts). Existing `check_all` / `update` behavior is untouched —
+  `ota update <name>` keeps its exact semantics.
+- 26 new tests (13 unit + 13 E2E/workflow); total suite 1371 passed,
+  coverage 97.09% (gate green). New tests: `test_core.py` —
+  `TestOtaUpdateAll`; `test_full_e2e.py` — `TestOtaUpdateAllCommand`
+  (JSON outcomes, text streaming + tally, empty-plan hint, ID+`--all`
+  rejection, failed-device continue, stop-on-failure, `--max` cap,
+  timeout-to-running row, single-device path unchanged, downgrade topics)
+  and `TestOtaUpdateAllWorkflows` (`ota check --all` → roll with
+  summarizer agreement, timed-out flash → `ota progress` hand-off on the
+  same client). Documentation updated in README.md, the package README,
+  both SKILL.md copies, TEST.md and CLAUDE.md.
+
 ## [0.18.0] — 2026-12-12
 
 - **OTA progress watching (`ota progress`)**: `ota check` finds the update

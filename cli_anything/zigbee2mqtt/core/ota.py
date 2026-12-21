@@ -7,9 +7,9 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Optional
+from typing import Callable, Optional
 
-from cli_anything.zigbee2mqtt.core.mqtt_client import BridgeClient
+from cli_anything.zigbee2mqtt.core.mqtt_client import BridgeClient, MqttError
 
 
 def check(
@@ -180,6 +180,130 @@ def check_all(
 def summarize_check(rows: list[dict]) -> dict:
     """Counts by status for a :func:`check_all` result."""
     counts = {k: 0 for k in _STATUS_ORDER}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    out = {"total": len(rows)}
+    out.update(counts)
+    return out
+
+
+# ───────────────────────────────────── network firmware roll (v0.19.0) ──────
+
+_ROLL_STATUSES = ("completed", "running", "failed")
+
+
+def update_all(
+    client: BridgeClient,
+    *,
+    timeout: float = 600.0,
+    sweep_timeout: float = 30.0,
+    include_disabled: bool = False,
+    downgrade: bool = False,
+    max_devices: Optional[int] = None,
+    stop_on_failure: bool = False,
+    on_device: Optional[Callable[[dict], None]] = None,
+) -> list[dict]:
+    """Roll the whole network's firmware: check every device, flash the ones
+    with an update, one after another.
+
+    This is the batch form of :func:`update` — ``ota check --all`` (v0.12)
+    finds who needs what and ``ota update`` flashes a single device; the gap
+    between them required shell scripting. Devices are updated **in series**
+    (never in parallel — a Zigbee network stays usable during a flash, but
+    two concurrent OTA transfers would saturate it), skipping the
+    coordinator and — like the sweep — disabled devices unless
+    *include_disabled* is set.
+
+    Each target is flashed exactly like the single-device command, so the
+    update request blocks until z2m responds. Three outcomes per device:
+
+    - ``completed`` — z2m acknowledged the roll (status ok).
+    - ``running``   — the response window of *timeout* seconds elapsed
+      without a completion response; the flash is likely still in progress
+      and can be followed with ``ota progress <device>``.
+    - ``failed``    — z2m returned an explicit error (device refused, no
+      image, left the network...). One broken battery device must not stop
+      the rest of the fleet, so the roll moves on unless *stop_on_failure*
+      is set.
+
+    *max_devices* caps how many devices are flashed this run (use it to
+    spread a large roll over several evenings); *downgrade* flashes
+    latest-1 instead of latest (the sweep also targets the downgrade index
+    so the plan matches what is actually available); *on_device* receives
+    one ``{"event": "start", "device": name}`` dict before each trigger and
+    the finished row after it, so callers stream live progress in text mode.
+
+    Returns rows in flash order::
+
+        {
+          "friendly_name", "ieee_address",
+          "status",   # completed | running | failed
+          "detail",   # human-readable outcome (versions on success)
+          "data",     # z2m response data dict when it answered, else None
+        }
+    """
+    checks = check_all(
+        client,
+        timeout=sweep_timeout,
+        include_disabled=include_disabled,
+        downgrade=downgrade,
+    )
+    targets = [r for r in checks if r["status"] == "update_available"]
+    if max_devices is not None and max_devices >= 0:
+        targets = targets[:max_devices]
+
+    rows: list[dict] = []
+    for t in targets:
+        name = t["friendly_name"]
+        id_ = t["ieee_address"] or name
+        row: dict = {
+            "friendly_name": name,
+            "ieee_address": t.get("ieee_address"),
+            "status": "failed",
+            "detail": "",
+            "data": None,
+        }
+        if on_device is not None:
+            on_device({"event": "start", "device": name})
+        try:
+            resp = update(client, id_, timeout=timeout, downgrade=downgrade)
+        except MqttError as exc:
+            msg = str(exc)
+            if "timed out" in msg:
+                row["status"] = "running"
+                row["detail"] = (
+                    f"no completion response within {timeout:g}s — the flash may still be "
+                    f"in progress; follow with `ota progress {name}`"
+                )
+            else:
+                row["status"] = "failed"
+                row["detail"] = msg.split(":", 1)[-1].strip() if ":" in msg else msg
+        else:
+            row["status"] = "completed"
+            data = resp.get("data")
+            row["data"] = data if isinstance(data, dict) else None
+            detail = "update applied"
+            if isinstance(data, dict) and data:
+                bits = []
+                for key in ("from", "to", "installed_version", "latest_version"):
+                    if data.get(key) is not None:
+                        bits.append(f"{key} {data[key]}")
+                if bits:
+                    detail = bits[0]
+                    if len(bits) > 1:
+                        detail = f"{bits[0]} → {bits[1]}"
+            row["detail"] = detail
+        rows.append(row)
+        if on_device is not None:
+            on_device(row)
+        if stop_on_failure and row["status"] == "failed":
+            break
+    return rows
+
+
+def summarize_update_all(rows: list[dict]) -> dict:
+    """Counts by outcome for a :func:`update_all` result."""
+    counts = {s: 0 for s in _ROLL_STATUSES}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     out = {"total": len(rows)}

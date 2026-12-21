@@ -20,14 +20,43 @@ This is exactly the CI gate; it must exit 0 before merge.
 
 | File | What it covers |
 |---|---|
-| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash**), groups, scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep incl. `--downgrade` + OTA progress watching (v0.18.0)**: `extract_update` / `summarize_progress` / `watch_update_progress`), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
-| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement), v0.18.0 `ota progress` tests + workflow tests (`ota check --all` → progress watch, `ota schedule` → progress until completion) |
+| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash**), groups, scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep + `update_all` fleet roll incl. `--downgrade` (v0.19.0) + OTA progress watching (v0.18.0)**: `extract_update` / `summarize_progress` / `watch_update_progress`), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
+| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement), v0.18.0 `ota progress` tests + workflow tests (`ota check --all` → progress watch, `ota schedule` → progress until completion), v0.19.0 `ota update --all` tests + workflow tests (check sweep → roll, timed-out flash → `ota progress` handoff) |
 | `test_cli_helpers.py` | CLI helper functions (`emit`, `_print_table`, `_parse_kv_fields`, …) |
 | `test_refine.py` | The v0.2.0 refine pass: bindings, generate-converter, configure-reporting, install codes, extensions, group options |
 | `test_coverage_boost.py` / `test_coverage_boost2.py` | Branch coverage for watch callbacks, malformed payloads, k8s backend |
 | `test_refine2.py` | Second refine pass: interactive REPL loop E2E (banner, exit/quit/help, command dispatch, unknown-command and exception handling, EOF/Ctrl-C, bare-invocation fallback), ReplSkin banner/prompt/session factory (incl. ImportError fallbacks), CLI argument error paths (invalid JSON, missing keys, clobber guard, unknown cluster/extension, MqttError propagation), core branches (log-level get/set, device disable/enable/last_seen, flatten edge cases, extension save validation, converter ls parsing, env overrides, BridgeClient payload coercion + missing-paho guard) |
 | `test_repl_skin.py` | REPL prompt/parsing helpers |
 | `test_b101_regression.py`, `test_b105_regression.py`, `test_security_regression.py` | Regression locks: no `time.time()` misuse, shell-safety, callback exceptions logged |
+
+## Latest run (refine pass 12 / v0.19.0, 2026-12-21)
+
+- **1371 passed, 0 failed** (26 new: 13 unit + 13 E2E/workflow)
+- Coverage: gate green (`--cov-fail-under=80`), 97.09% total
+- `ruff check` / `ruff format --check` / `bandit -ll`: clean
+- New in this run: **fleet firmware roll** — `ota update --all [options]`
+  closes the gap between `ota check --all` (who needs a flash) and
+  `ota update <name>` (one flash at a time): it sweeps the network (same
+  sweep as `check --all`, honoring `--include-disabled`, `--downgrade`, a
+  `--sweep-timeout`), then flashes every device with a pending update
+  **in series**, recording a per-device outcome row: `completed`
+  (z2m acknowledged), `running` (no completion response within `--timeout`
+  — likely still in progress; hands off to `ota progress`), or `failed`
+  (z2m refused). One broken battery device never stops the rest of the
+  fleet — unlike `--stop-on-failure`. `--max N` spreads a big roll over
+  several runs; text mode streams `→ flashing 'x'…` / `✔ completed` /
+  `✘ failed` lines live plus an outcome tally; `--json` is a pure row list.
+  Core: `update_all` (sweep → serial flash with an `on_device` streaming
+  hook) and `summarize_update_all` (client-free outcome counts) in
+  `core/ota.py`. New tests: `test_core.py` — `TestOtaUpdateAll` (plan
+  filtering, versions, timeout→running, error→failed-continue,
+  stop-on-failure, cap, include-disabled, downgrade topics, callback,
+  empty plan, summarizer); `test_full_e2e.py` — `TestOtaUpdateAllCommand`
+  (JSON rows, text streaming + tally, empty-plan hint, ID+--all rejection,
+  failed-continue, stop-on-failure, `--max`, timeout row, single-device
+  unchanged, downgrade topics) and `TestOtaUpdateAllWorkflows`
+  (`ota check --all` → roll with summarizer agreement, timed-out flash →
+  `ota progress` handoff).
 
 ## Latest run (refine pass 11 / v0.18.0, 2026-12-12)
 
