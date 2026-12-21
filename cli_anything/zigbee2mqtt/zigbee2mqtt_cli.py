@@ -2108,7 +2108,43 @@ def ota_check(ctx, id_or_name, check_all_flag, include_disabled, with_update, do
 
 
 @ota.command("update")
-@click.argument("id_or_name")
+@click.argument("id_or_name", required=False)
+@click.option(
+    "--all",
+    "update_all_flag",
+    is_flag=True,
+    default=False,
+    help=(
+        "Roll the whole network: check every device, flash each one with an "
+        "available update in series (skips coordinator and disabled devices — "
+        "--include-disabled overrides)."
+    ),
+)
+@click.option(
+    "--include-disabled",
+    is_flag=True,
+    default=False,
+    help="With --all: also check and flash disabled devices.",
+)
+@click.option(
+    "--max",
+    "max_devices",
+    type=int,
+    default=None,
+    help="With --all: flash at most N devices this run.",
+)
+@click.option(
+    "--stop-on-failure",
+    is_flag=True,
+    default=False,
+    help="With --all: abort the roll when a device fails to update.",
+)
+@click.option(
+    "--sweep-timeout",
+    default=30.0,
+    type=float,
+    help="With --all: per-device check-response timeout in seconds (default 30).",
+)
 @click.option(
     "--timeout", default=600.0, type=float, help="How long to wait for completion (default 600s)."
 )
@@ -2122,8 +2158,62 @@ def ota_check(ctx, id_or_name, check_all_flag, include_disabled, with_update, do
     prompt="Trigger OTA update? Device may be unavailable for several minutes."
 )
 @click.pass_context
-def ota_update(ctx, id_or_name, timeout, downgrade):
-    """Start an OTA update for a device."""
+def ota_update(
+    ctx,
+    id_or_name,
+    update_all_flag,
+    include_disabled,
+    max_devices,
+    stop_on_failure,
+    sweep_timeout,
+    timeout,
+    downgrade,
+):
+    """Start an OTA update for a device — or roll the whole network with --all."""
+    if update_all_flag:
+        if id_or_name:
+            _abort("cannot combine ID_OR_NAME with --all (each device is swept and flashed).")
+        as_json = bool(ctx.obj.get("as_json"))
+
+        def _on_device(evt: dict) -> None:
+            if as_json:
+                return
+            if evt.get("event") == "start":
+                click.echo(f"→ flashing '{evt['device']}'…")
+                return
+            icon = {"completed": "✔", "running": "…", "failed": "✘"}.get(evt.get("status"), "?")
+            line = f"{icon} {evt.get('friendly_name')} — {evt.get('status')}"
+            if evt.get("detail"):
+                line += f": {evt['detail']}"
+            click.echo(line)
+
+        with make_client(ctx) as c:
+            rows = ota_core.update_all(
+                c,
+                timeout=timeout,
+                sweep_timeout=sweep_timeout,
+                include_disabled=include_disabled,
+                downgrade=downgrade,
+                max_devices=max_devices,
+                stop_on_failure=stop_on_failure,
+                on_device=_on_device,
+            )
+            emit(ctx, rows)
+        if not as_json:
+            if not rows:
+                click.echo(
+                    "no devices with an available update "
+                    "(run `ota check --all` for the full firmware state)"
+                )
+            else:
+                counts = ota_core.summarize_update_all(rows)
+                click.echo(
+                    "rolled {total} device(s): {completed} completed, "
+                    "{running} running, {failed} failed".format(**counts)
+                )
+        return
+    if not id_or_name:
+        _abort("give a device name or --all.")
     with make_client(ctx) as c:
         emit(ctx, ota_core.update(c, id_or_name, timeout=timeout, downgrade=downgrade))
 

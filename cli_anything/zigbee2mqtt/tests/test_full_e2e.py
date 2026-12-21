@@ -16,6 +16,7 @@ import pytest
 # We use the CLI as the entry point
 from click.testing import CliRunner
 
+from cli_anything.zigbee2mqtt.core.mqtt_client import MqttError
 from cli_anything.zigbee2mqtt.zigbee2mqtt_cli import cli
 
 
@@ -1178,6 +1179,269 @@ class TestOtaCheckAllSweep:
         result = self._invoke(client, ["--json", "ota", "schedule", target])
         assert result.exit_code == 0, result.output
         assert json.loads(result.output) == {"status": "ok"}
+
+
+class _RollClient(FakeBridgeClient):
+    """Fake client: per-id ota check responses + per-id ota update responses."""
+
+    def __init__(self, devices, per_device_checks=None, per_device_updates=None):
+        super().__init__()
+        self.set_retained("zigbee2mqtt/bridge/devices", json.dumps(devices))
+        self._checks = per_device_checks or {}
+        self._updates = per_device_updates or {}
+        self.update_calls: list[tuple[str, dict]] = []
+
+    def request(self, path, payload=None, *, timeout=15.0):
+        if path in ("device/ota_update/check", "device/ota_update/check/downgrade"):
+            return self._checks.get(
+                payload["id"], {"status": "error", "error": "no canned check response"}
+            )
+        if path in ("device/ota_update/update", "device/ota_update/update/downgrade"):
+            self.update_calls.append((path, payload))
+            resp = self._updates.get(payload["id"], {"status": "ok", "data": {}})
+            if isinstance(resp, Exception):
+                raise resp
+            return resp
+        return super().request(path, payload, timeout=timeout)
+
+
+# ── ota update --all (network firmware roll, v0.19.0) ─────────────────────────
+
+
+class TestOtaUpdateAllCommand:
+    def _invoke(self, client, args):
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            return _runner().invoke(cli, ["--mqtt-host", "x", *args])
+
+    @staticmethod
+    def _client(**updates):
+        checks = {
+            "0xaaaa": {"status": "ok", "data": {"update_available": True}},
+            "0xbbbb": {"status": "ok", "data": {"update_available": False}},
+            "0xcccc": {
+                "status": "error",
+                "error": "Device 'old_plug' does not support OTA updates",
+            },
+        }
+        return _RollClient(_sweep_devices(), checks, updates)
+
+    def test_json_roll_flashes_only_devices_with_updates(self):
+        client = self._client()
+        result = self._invoke(client, ["--json", "ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert [r["friendly_name"] for r in rows] == ["lamp1"]
+        assert rows[0]["status"] == "completed"
+        assert client.update_calls == [("device/ota_update/update", {"id": "0xaaaa"})]
+
+    def test_text_roll_streams_and_summarizes(self):
+        client = self._client()
+        result = self._invoke(client, ["ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert "→ flashing 'lamp1'…" in result.output
+        assert "✔ lamp1 — completed" in result.output
+        assert "rolled 1 device(s): 1 completed, 0 running, 0 failed" in result.output
+        # the row table still lands in text mode (emit) before the summary
+        assert "lamp1" in result.output
+        assert "completed" in result.output
+
+    def test_no_devices_with_updates_prints_hint(self):
+        client = _RollClient(
+            _sweep_devices(),
+            {"0xbbbb": {"status": "ok", "data": {"update_available": False}}},
+        )
+        result = self._invoke(client, ["--json", "ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == []
+        # text mode explains the empty roll instead of failing
+        result = self._invoke(client, ["ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert "no devices with an available update" in result.output
+
+    def test_name_plus_all_is_rejected(self):
+        client = self._client()
+        result = self._invoke(client, ["ota", "update", "lamp1", "--all", "--yes"])
+        assert result.exit_code != 0
+        assert "cannot combine" in result.output
+
+    def test_no_name_nor_all_is_an_error(self):
+        client = self._client()
+        result = self._invoke(client, ["ota", "update", "--yes"])
+        assert result.exit_code != 0
+        assert "give a device name or --all" in result.output
+
+    def test_failed_device_surfaces_and_roll_continues(self):
+        client = self._client(
+            **{
+                "0xaaaa": MqttError("device/ota_update/update: flash refused"),
+                "0xbbbb": {"status": "ok", "data": {"update_available": False}},
+            }
+        )
+        # sensor1 is also update-available for this test
+        client._checks["0xbbbb"] = {"status": "ok", "data": {"update_available": True}}
+        result = self._invoke(client, ["--json", "ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        # 'sensor1' sorts first in the sweep, so the failed device comes second
+        by_name = {r["friendly_name"]: r for r in rows}
+        assert by_name["sensor1"]["status"] == "completed"
+        assert by_name["lamp1"]["status"] == "failed"
+        assert "flash refused" in by_name["lamp1"]["detail"]
+        assert len(client.update_calls) == 2  # the roll moved on
+
+    def test_stop_on_failure_halts(self):
+        client = self._client(**{"0xaaaa": MqttError("device/ota_update/update: flash refused")})
+        # sensor1 sorts first and succeeds; lamp1 fails and halts the roll
+        client._checks["0xbbbb"] = {"status": "ok", "data": {"update_available": True}}
+        result = self._invoke(
+            client, ["--json", "ota", "update", "--all", "--stop-on-failure", "--yes"]
+        )
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        by_name = {r["friendly_name"]: r for r in rows}
+        # sensor1 first (completed), then lamp1 fails — nothing after it
+        assert [r["friendly_name"] for r in rows][-1] == "lamp1"
+        assert by_name["lamp1"]["status"] == "failed"
+
+    def test_max_devices_caps_roll(self):
+        client = self._client()
+        client._checks["0xbbbb"] = {"status": "ok", "data": {"update_available": True}}
+        result = self._invoke(client, ["--json", "ota", "update", "--all", "--max", "1", "--yes"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert [r["friendly_name"] for r in rows] == ["lamp1"]
+        assert len(client.update_calls) == 1
+
+    def test_timeout_row_is_running(self):
+        client = self._client()
+        # no canned update response → the fake answers instantly; force the
+        # BridgeClient timeout path instead (MqttError with the timeout text)
+        with patch(
+            "cli_anything.zigbee2mqtt.core.ota.update",
+            side_effect=MqttError("timed out waiting for response to device/ota_update/update"),
+        ):
+            result = self._invoke(client, ["--json", "ota", "update", "--all", "--yes"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert rows[0]["status"] == "running"
+        assert "ota progress lamp1" in rows[0]["detail"]
+
+    def test_single_device_update_still_works(self):
+        client = FakeBridgeClient()
+        client.set_response(
+            "device/ota_update/update",
+            {"status": "ok", "data": {"from": "1.0"}},
+        )
+        result = self._invoke(client, ["--json", "ota", "update", "lamp1", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["data"]["from"] == "1.0"
+        assert client.requests[0][0] == "device/ota_update/update"
+
+    def test_downgrade_roll_uses_downgrade_topics(self):
+        checks = {
+            ieee: {"status": "ok", "data": {"update_available": True}}
+            for ieee in ("0xaaaa", "0xbbbb")
+        }
+        client = _RollClient(_sweep_devices(), checks)
+        result = self._invoke(client, ["--json", "ota", "update", "--all", "--downgrade", "--yes"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)
+        assert len(rows) == 2
+        assert all(r["status"] == "completed" for r in rows)
+        assert client.update_calls[0] == ("device/ota_update/update/downgrade", {"id": "0xaaaa"})
+
+
+class _RollProgressClient(_RollClient):
+    """Roll client whose subscribe() replays canned device-state publishes."""
+
+    def __init__(self, devices, checks=None, updates=None):
+        super().__init__(devices, checks, updates)
+        self._states: list[tuple[str, str]] = []
+        self.subscribed: list[str] = []
+
+    def add_state(self, name, payload):
+        body = payload if isinstance(payload, str) else json.dumps(payload)
+        self._states.append((f"zigbee2mqtt/{name}", body))
+
+    def subscribe(self, filter_, callback):
+        self.subscribed.append(filter_)
+        for topic, payload in list(self._states):
+            callback(topic, payload)
+
+
+@patch(
+    "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+    lambda ctx: FakeBridgeClient(),
+)
+class TestOtaUpdateAllWorkflows:
+    def test_check_all_then_update_all_roll(self):
+        """The full fleet-maintenance pipeline: sweep → roll → verify rows."""
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        checks = {
+            "0xaaaa": {"status": "ok", "data": {"update_available": True}},
+            "0xbbbb": {"status": "ok", "data": {"update_available": False}},
+        }
+        client = _RollClient(_sweep_devices(), checks)
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            runner = _runner()
+            sweep = runner.invoke(cli, ["--mqtt-host", "x", "--json", "ota", "check", "--all"])
+            assert sweep.exit_code == 0, sweep.output
+            targets = [
+                r["friendly_name"]
+                for r in json.loads(sweep.output)
+                if r["status"] == "update_available"
+            ]
+            assert targets == ["lamp1"]
+
+            roll = runner.invoke(
+                cli, ["--mqtt-host", "x", "--json", "ota", "update", "--all", "--yes"]
+            )
+            assert roll.exit_code == 0, roll.output
+            rows = json.loads(roll.output)
+            assert [r["friendly_name"] for r in rows] == targets
+
+            # the client-free summarizer agrees with the CLI rows
+            summary = ota_core.summarize_update_all(rows)
+            assert summary == {"total": 1, "completed": 1, "running": 0, "failed": 0}
+
+    def test_running_roll_hands_off_to_progress_watch(self):
+        """A timed-out flash is 'running' — `ota progress` picks it up next."""
+        from cli_anything.zigbee2mqtt.core import ota as ota_core
+
+        checks = {"0xaaaa": {"status": "ok", "data": {"update_available": True}}}
+        client = _RollProgressClient(_sweep_devices(), checks)
+        client.add_state("lamp1", {"update": {"state": "updating", "progress": 60.0}})
+        with patch(
+            "cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client",
+            lambda ctx: client,
+        ):
+            runner = _runner()
+            with patch(
+                "cli_anything.zigbee2mqtt.core.ota.update",
+                side_effect=MqttError("timed out waiting for response to device/ota_update/update"),
+            ):
+                roll = runner.invoke(
+                    cli, ["--mqtt-host", "x", "--json", "ota", "update", "--all", "--yes"]
+                )
+            assert roll.exit_code == 0, roll.output
+            row = json.loads(roll.output)[0]
+            assert row["status"] == "running"
+
+            progress = runner.invoke(
+                cli, ["--mqtt-host", "x", "--json", "ota", "progress", "lamp1", "--duration", "0.1"]
+            )
+            assert progress.exit_code == 0, progress.output
+            samples = json.loads(progress.output)
+            assert samples[0]["state"] == "updating"
+            assert samples[0]["progress"] == 60.0
+            assert ota_core.summarize_progress(samples)["still_updating"] is True
 
 
 # ── network ───────────────────────────────────────────────────────────────────

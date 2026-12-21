@@ -44,7 +44,7 @@ overrides also work: `CLI_Z2M_MQTT_HOST`, `CLI_Z2M_BASE_TOPIC`, etc.
 | `device` | `list / find / show / rename / remove / configure / interview / options / set / get / watch / state / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen` — `open / close / stop / position / tilt` are the cover shortcuts (v0.15.0) |
 | `group` | `list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt` — the first six after `state` are lighting groupcasts (v0.10.0), the last five cover groupcasts (v0.15.0) |
 | `scene` | `list / store / recall / add / rename / remove / remove-all` — Zigbee scenes on a device or group |
-| `ota` | `check [name \| --all] / update / abort / schedule / unschedule / progress` — `check --all` sweeps the whole network for pending firmware; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer, `progress` (v0.18.0) streams the running (or scheduled) update live |
+| `ota` | `check [name \| --all] / update [name \| --all] / abort / schedule / unschedule / progress` — `check --all` sweeps the whole network for pending firmware; `update --all` (v0.19.0) rolls every pending device in series; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer, `progress` (v0.18.0) streams the running (or scheduled) update live |
 | `network` | `permit-join on/off / map / topology / touchlink-* / coordinator-check / backup / stats / watch-join / await-join` — `stats` is the one-shot fleet health summary (v0.12.0); `topology` (v0.17.0) analyzes the mesh for weak links and isolated nodes; `watch-join` / `await-join` (v0.16.0) answer "did my new device join?" |
 | `install-code` | `add / remove` — pre-register codes for join-protected devices (Bosch, certain Aqara) |
 | `converter` | `list / show / add / remove / save` — `save` pushes a converter through the MQTT bridge API (saved **and** hot-loaded, no restart, no kubectl); `list / show / remove` also have `--via-mqtt` variants against the bridge's retained inventory |
@@ -100,6 +100,8 @@ cli-anything-zigbee2mqtt --json group close 'dining-shades'          # one room 
 cli-anything-zigbee2mqtt ota check 'Radiator - Master Bedroom'
 cli-anything-zigbee2mqtt --json ota check --all          # whole-network firmware sweep
 cli-anything-zigbee2mqtt --json ota check --all --with-update   # only pending updates
+cli-anything-zigbee2mqtt ota update --all                       # flash every pending device, one by one
+cli-anything-zigbee2mqtt --json ota update --all --max 2        # spread the roll over several runs
 cli-anything-zigbee2mqtt ota update 'Radiator - Master Bedroom'
 cli-anything-zigbee2mqtt ota schedule 'Radiator - Master Bedroom'
 cli-anything-zigbee2mqtt ota unschedule 'Radiator - Master Bedroom'   # back out
@@ -521,6 +523,44 @@ normalization), `summarize_progress` (client-free facts over recorded
 samples) and `watch_update_progress` (the transport wrapper) live in
 `core/ota.py` — all unit-tested without a broker.
 
+### Fleet firmware roll: `ota update --all` (v0.19.0)
+
+`ota check --all` tells you *who* needs a firmware update; `ota update` flashes
+*one* device. A whole-network patch therefore meant shelling out — a jq filter
+plus a loop, with no record of what succeeded. `ota update --all` closes that
+gap: it sweeps the network (same sweep as `check --all`, so `--include-disabled`
+and `--downgrade` behave identically), then flashes every device with a pending
+update **one after another** — a Zigbee network stays usable during a flash,
+but two concurrent OTA transfers would saturate it.
+
+```bash
+cli-anything-zigbee2mqtt ota update --all
+# → flashing 'lamp1'…
+# ✔ lamp1 — completed: 1.2 → 2.0
+# → flashing 'sensor1'…
+# ✘ sensor1 — failed: device went to sleep
+# rolled 2 device(s): 1 completed, 0 running, 1 failed
+
+# cap the blast radius / fail fast / inspect before you leap
+cli-anything-zigbee2mqtt --json ota update --all --max 5
+cli-anything-zigbee2mqtt --json ota update --all --stop-on-failure
+cli-anything-zigbee2mqtt --json ota check --all --with-update   # the plan without the flash
+```
+
+* Per-device outcomes are machine-readable rows: `status` is
+  `completed` (z2m acknowledged the roll), `running` (no completion response
+  inside `--timeout` — the flash is likely still in progress; hand off to
+  `ota progress <device>`), or `failed` (z2m refused explicitly). One broken
+  battery device never aborts the rest of the fleet — unless
+  `--stop-on-failure` says it must.
+* `--include-disabled` extends the sweep to disabled devices;
+  `--sweep-timeout` sizes the per-device check; `--max N` spreads a large
+  roll over several runs. The `update --all --downgrade` variant sweeps the
+  downgrade index and flashes latest-1, same flag semantics.
+* Core functions `update_all` (sweep → serial flash, `on_device` hook for
+  live text streaming) and `summarize_update_all` (client-free outcome
+  counts) live in `core/ota.py` — all unit-tested without a broker.
+
 ### Raw bridge requests: the escape hatch (v0.14.0)
 
 The typed groups above wrap every bridge request/response endpoint z2m exposed
@@ -603,7 +643,7 @@ cli_anything/zigbee2mqtt/
 │   ├── groups.py           # group CRUD + membership + options
 │   │                       # + set_state / get_state / read_state (groupcast control)
 │   ├── scenes.py           # scene store/recall/add/remove/remove_all/rename + list
-│   ├── ota.py              # OTA check / update / abort / schedule / unschedule (+ downgrade)
+│   ├── ota.py              # OTA check / update (single + --all roll) / abort / schedule / unschedule (+ downgrade)
 │   │                       # + check_all (whole-network firmware sweep)
 │   ├── admin.py            # permit-join / map / touchlink / coordinator / backup
 │   ├── converters.py       # converters: file mgmt (kubectl) + MQTT save/remove (hot-load)
