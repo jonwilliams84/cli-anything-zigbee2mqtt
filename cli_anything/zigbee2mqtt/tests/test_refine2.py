@@ -104,7 +104,7 @@ def _script_repl(monkeypatch, lines, tmp_path, **client_overrides):
         try:
             return next(seq)
         except StopIteration:
-            raise EOFError
+            raise EOFError from None
 
     errors: list[str] = []
 
@@ -197,7 +197,7 @@ class TestReplLoop:
             try:
                 return next(seq)
             except StopIteration:
-                raise EOFError
+                raise EOFError from None
 
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setattr(ReplSkin, "get_input", fake_get_input)

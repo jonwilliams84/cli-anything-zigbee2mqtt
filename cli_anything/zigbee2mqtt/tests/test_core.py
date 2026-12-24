@@ -5840,7 +5840,7 @@ class TestWatchUpdateProgress:
             ota_core.watch_update_progress(FakeWatchClient(), "", duration=0)
         except ValueError as exc:
             if "device is required" not in str(exc):
-                raise AssertionError(f"unexpected message {exc}")
+                raise AssertionError(f"unexpected message {exc}") from exc
         else:
             raise AssertionError("expected ValueError")
 

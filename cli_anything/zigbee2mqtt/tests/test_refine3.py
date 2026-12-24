@@ -316,7 +316,7 @@ def _script_repl(monkeypatch, lines, tmp_path):
         try:
             return next(seq)
         except StopIteration:
-            raise EOFError
+            raise EOFError from None
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("NO_COLOR", raising=False)
