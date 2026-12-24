@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## [0.20.0] — 2026-12-24
+
+- **`--version` on the top-level CLI**: `cli-anything-zigbee2mqtt --version`
+  prints `cli-anything-zigbee2mqtt, version X` from the package `__version__`
+  — the same value the Release workflow checks against `setup.py` before
+  tagging — so the CLI can never report a version pip did not install.
+
 ## [0.19.0] — 2026-12-21
 
 - **Fleet firmware roll (`ota update --all`)**: v0.12.0 added `ota check
