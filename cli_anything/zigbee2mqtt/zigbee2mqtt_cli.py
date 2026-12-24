@@ -8,6 +8,7 @@ from pathlib import Path
 
 import click
 
+from cli_anything.zigbee2mqtt import __version__
 from cli_anything.zigbee2mqtt.core import (
     admin,
     attributes as attributes_core,
@@ -197,6 +198,11 @@ def _preflight_attributes(target, cluster, *, attributes=None, payload=None) -> 
 
 
 @click.group(context_settings=CONTEXT_SETTINGS, invoke_without_command=True)
+# Single source for the reported version: ``__version__`` in the package
+# __init__, which the Release workflow (.github/workflows/release.yml) checks
+# against setup.py before tagging — so --version can never disagree with what
+# pip installs.
+@click.version_option(version=__version__, prog_name="cli-anything-zigbee2mqtt")
 @click.option("--mqtt-host", default=None, help="MQTT broker host (e.g. 10.32.100.5)")
 @click.option("--mqtt-port", default=None, type=int, help="MQTT broker port (default 1883)")
 @click.option("--mqtt-username", default=None)
