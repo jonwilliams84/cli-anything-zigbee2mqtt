@@ -6112,3 +6112,318 @@ class TestOtaProgressWorkflows:
         from cli_anything.zigbee2mqtt.core import ota as ota_core
 
         assert "progress" in ota_core.update.__doc__
+
+
+# ── climate (thermostat) convenience commands (v0.21.0 refine) ───────────────
+
+CLIMATE_DEVICES = [
+    {
+        "friendly_name": "Lounge TRV",
+        "ieee_address": "0xddd",
+        "type": "EndDevice",
+        "power_source": "Mains (single phase)",
+        "manufacturer": "Eurotronic",
+        "supported": True,
+        "disabled": False,
+        "definition": {
+            "model": "Spirit Zigbee wireless heater thermostat",
+            "vendor": "Eurotronic",
+            "exposes": [
+                {
+                    "type": "climate",
+                    "features": [
+                        {"property": "current_heating_setpoint", "access": 7},
+                        {"property": "occupied_cooling_setpoint", "access": 7},
+                        {"property": "local_temperature", "access": 5},
+                        {"property": "system_mode", "access": 7},
+                        {"property": "preset", "access": 7},
+                        {"property": "fan_mode", "access": 7},
+                    ],
+                },
+                {"type": "number", "name": "pi_heating_demand"},
+            ],
+        },
+    }
+]
+
+
+class TestClimateCommands:
+    """device setpoint / system-mode / fan-mode / preset / climate (v0.21.0)."""
+
+    def _client(self):
+        client = FakeBridgeClient()
+        client.set_retained("zigbee2mqtt/bridge/devices", json.dumps(CLIMATE_DEVICES))
+        return client
+
+    def _run(self, client, *args, as_json=False):
+        argv = (["--json"] if as_json else []) + ["--mqtt-host", "x", *args]
+        with patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: client):
+            return _runner().invoke(cli, argv)
+
+    def test_setpoint(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "setpoint", "Lounge TRV", "21.5")
+        assert result.exit_code == 0, result.output
+        assert client.published == [
+            ("zigbee2mqtt/Lounge TRV/set", {"current_heating_setpoint": 21.5})
+        ]
+
+    def test_setpoint_cool_flag_selects_cooling_key(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "setpoint", "Lounge TRV", "24", "--cool")
+        assert result.exit_code == 0, result.output
+        assert client.published == [
+            ("zigbee2mqtt/Lounge TRV/set", {"occupied_cooling_setpoint": 24.0})
+        ]
+
+    def test_setpoint_out_of_range_aborts_before_connect(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "setpoint", "Lounge TRV", "200")
+        assert result.exit_code != 0
+        assert "between" in result.output
+        assert client.published == []
+
+    def test_system_mode(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "system-mode", "Lounge TRV", "HEAT")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/Lounge TRV/set", {"system_mode": "heat"})]
+
+    def test_system_mode_invalid_aborts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "system-mode", "Lounge TRV", "warp")
+        assert result.exit_code != 0
+        assert "system mode must be one of" in result.output
+        assert client.published == []
+
+    def test_fan_mode(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "fan-mode", "Lounge TRV", "Auto")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/Lounge TRV/set", {"fan_mode": "auto"})]
+
+    def test_fan_mode_invalid_aborts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "fan-mode", "Lounge TRV", "tornado")
+        assert result.exit_code != 0
+        assert client.published == []
+
+    def test_preset(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "preset", "Lounge TRV", "eco")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/Lounge TRV/set", {"preset": "eco"})]
+
+    def test_preset_blank_aborts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "preset", "Lounge TRV", "  ")
+        assert result.exit_code != 0
+        assert "non-empty" in result.output
+        assert client.published == []
+
+    def test_ieee_address_resolved_to_friendly_name(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "setpoint", "0xddd", "20")
+        assert result.exit_code == 0, result.output
+        assert client.published == [
+            ("zigbee2mqtt/Lounge TRV/set", {"current_heating_setpoint": 20.0})
+        ]
+
+    def test_unknown_device_aborts_without_publish(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "setpoint", "Ghost TRV", "20")
+        assert result.exit_code != 0
+        assert "no device matching" in result.output
+        assert client.published == []
+
+    def test_json_output_shape(self, fake_client):
+        client = self._client()
+        result = self._run(client, "device", "system-mode", "Lounge TRV", "heat", as_json=True)
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["topic"] == "zigbee2mqtt/Lounge TRV/set"
+        assert data["published"] == {"system_mode": "heat"}
+        assert data["friendly_name"] == "Lounge TRV"
+        assert data["rc"] == 0
+
+    def test_climate_reads_only_climate_keys(self, fake_client):
+        client = self._client()
+        client.set_retained(
+            "zigbee2mqtt/Lounge TRV",
+            json.dumps(
+                {
+                    "local_temperature": 19.5,
+                    "current_heating_setpoint": 21,
+                    "system_mode": "heat",
+                    "linkquality": 88,
+                    "battery": 3.1,
+                }
+            ),
+        )
+        result = self._run(client, "device", "climate", "Lounge TRV", as_json=True)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {
+            "local_temperature": 19.5,
+            "current_heating_setpoint": 21,
+            "system_mode": "heat",
+        }
+
+    def test_climate_empty_when_device_has_no_climate_surfaces(self, fake_client):
+        client = FakeBridgeClient()
+        result = self._run(client, "device", "climate", "Lounge TRV")
+        assert result.exit_code == 0, result.output
+        assert "no climate surfaces" in result.output
+
+    def test_help_lists_climate_commands(self, fake_client):
+        result = _runner().invoke(cli, ["device", "--help"])
+        assert result.exit_code == 0, result.output
+        for cmd in ("setpoint", "system-mode", "fan-mode", "preset", "climate"):
+            assert cmd in result.output
+
+
+class TestGroupClimateCommands:
+    """group setpoint / system-mode / fan-mode / preset (v0.21.0)."""
+
+    def _client(self):
+        client = FakeBridgeClient()
+        client.set_retained("zigbee2mqtt/bridge/groups", E2E_GROUPS)
+        return client
+
+    def _run(self, client, *args, as_json=False):
+        argv = (["--json"] if as_json else []) + ["--mqtt-host", "x", *args]
+        with patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: client):
+            return _runner().invoke(cli, argv)
+
+    def test_setpoint_groupcasts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "setpoint", "kitchen-lights", "21")
+        assert result.exit_code == 0, result.output
+        assert client.published == [
+            ("zigbee2mqtt/kitchen-lights/set", {"current_heating_setpoint": 21.0})
+        ]
+
+    def test_setpoint_cool_flag_groupcasts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "setpoint", "kitchen-lights", "25", "--cool")
+        assert result.exit_code == 0, result.output
+        assert client.published == [
+            ("zigbee2mqtt/kitchen-lights/set", {"occupied_cooling_setpoint": 25.0})
+        ]
+
+    def test_system_mode_groupcasts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "system-mode", "kitchen-lights", "auto")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/kitchen-lights/set", {"system_mode": "auto"})]
+
+    def test_fan_mode_groupcasts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "fan-mode", "kitchen-lights", "low")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/kitchen-lights/set", {"fan_mode": "low"})]
+
+    def test_preset_groupcasts(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "preset", "kitchen-lights", "eco")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/kitchen-lights/set", {"preset": "eco"})]
+
+    def test_invalid_setpoint_aborts_before_connect(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "setpoint", "kitchen-lights", "500")
+        assert result.exit_code != 0
+        assert "between" in result.output
+        assert client.published == []
+
+    def test_numeric_group_id_resolves_to_friendly_name_topic(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "system-mode", "2", "heat")
+        assert result.exit_code == 0, result.output
+        assert client.published == [("zigbee2mqtt/Hallway/set", {"system_mode": "heat"})]
+
+    def test_unknown_group_aborts_without_publish(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "setpoint", "ghost-group", "21")
+        assert result.exit_code != 0
+        assert "no group matching" in result.output
+        assert client.published == []
+
+    def test_json_output_shape_includes_group_id(self, fake_client):
+        client = self._client()
+        result = self._run(client, "group", "preset", "kitchen-lights", "eco", as_json=True)
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["topic"] == "zigbee2mqtt/kitchen-lights/set"
+        assert data["published"] == {"preset": "eco"}
+        assert data["id"] == 1
+        assert data["rc"] == 0
+
+    def test_help_lists_climate_commands(self, fake_client):
+        result = _runner().invoke(cli, ["group", "--help"])
+        assert result.exit_code == 0, result.output
+        for cmd in ("setpoint", "system-mode", "fan-mode", "preset"):
+            assert cmd in result.output
+
+
+class TestClimateWorkflows:
+    """Combine climate commands with discovery and state read-back."""
+
+    def test_find_climate_device_then_set_setpoint(self, fake_client):
+        """device find --capability current_heating_setpoint → device setpoint."""
+        client = FakeBridgeClient()
+        client.set_retained("zigbee2mqtt/bridge/devices", json.dumps(CLIMATE_DEVICES))
+        r = _runner()
+        with patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: client):
+            found = r.invoke(
+                cli,
+                [
+                    "--json",
+                    "--mqtt-host",
+                    "x",
+                    "device",
+                    "find",
+                    "--capability",
+                    "current_heating_setpoint",
+                ],
+            )
+            assert found.exit_code == 0, found.output
+            assert [d["friendly_name"] for d in json.loads(found.output)] == ["Lounge TRV"]
+            moved = r.invoke(cli, ["--mqtt-host", "x", "device", "setpoint", "Lounge TRV", "22"])
+            assert moved.exit_code == 0, moved.output
+            assert client.published == [
+                ("zigbee2mqtt/Lounge TRV/set", {"current_heating_setpoint": 22.0})
+            ]
+
+    def test_setpoint_then_climate_readback(self, fake_client):
+        """Set commands have no bridge/response — read the climate slice back."""
+        client = FakeBridgeClient()
+        client.set_retained("zigbee2mqtt/bridge/devices", json.dumps(CLIMATE_DEVICES))
+        r = _runner()
+        with patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: client):
+            set_cmd = r.invoke(cli, ["--mqtt-host", "x", "device", "setpoint", "Lounge TRV", "23"])
+            assert set_cmd.exit_code == 0, set_cmd.output
+            client.set_retained(
+                "zigbee2mqtt/Lounge TRV",
+                json.dumps({"current_heating_setpoint": 23, "system_mode": "heat"}),
+            )
+            back = r.invoke(cli, ["--json", "--mqtt-host", "x", "device", "climate", "Lounge TRV"])
+            assert back.exit_code == 0, back.output
+            assert json.loads(back.output) == {
+                "current_heating_setpoint": 23,
+                "system_mode": "heat",
+            }
+
+    def test_group_setpoint_then_group_state_readback(self, fake_client):
+        """Same as devices: groupcast set commands read back via group state."""
+        client = FakeBridgeClient()
+        client.set_retained("zigbee2mqtt/bridge/groups", E2E_GROUPS)
+        r = _runner()
+        with patch("cli_anything.zigbee2mqtt.zigbee2mqtt_cli.make_client", lambda ctx: client):
+            set_cmd = r.invoke(
+                cli, ["--mqtt-host", "x", "group", "system-mode", "kitchen-lights", "auto"]
+            )
+            assert set_cmd.exit_code == 0, set_cmd.output
+            client.set_retained("zigbee2mqtt/kitchen-lights", json.dumps({"system_mode": "auto"}))
+            back = r.invoke(cli, ["--json", "--mqtt-host", "x", "group", "state", "kitchen-lights"])
+            assert back.exit_code == 0, back.output
+            assert json.loads(back.output)["system_mode"] == "auto"

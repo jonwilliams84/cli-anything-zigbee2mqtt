@@ -1373,3 +1373,153 @@ def set_cover(client: BridgeClient, friendly_name: str, payload: dict) -> dict:
     topic = f"{client.base_topic}/{friendly_name}/set"
     rc = client.publish(topic, payload)
     return {"friendly_name": friendly_name, "topic": topic, "published": payload, "rc": rc}
+
+
+# ── climate (thermostat / climate device) convenience layer (v0.21.0 refine) ──
+
+# Sanity range for a setpoint in °C. z2m itself clamps to the thermostat's
+# exposed min/max temperatures; this only catches obviously bogus input.
+CLIMATE_SETPOINT_MIN = -50.0
+CLIMATE_SETPOINT_MAX = 100.0
+# ZCL Thermostat system-mode enum values z2m exposes (payloads are lowercase).
+CLIMATE_SYSTEM_MODES = (
+    "off",
+    "auto",
+    "cool",
+    "heat",
+    "emergency_heating",
+    "precooling",
+    "fan_only",
+    "dry",
+    "sleep",
+    "heating",
+    "cooling",
+)
+# Fan-mode enum values z2m exposes across thermostat / fan devices.
+CLIMATE_FAN_MODES = ("off", "on", "auto", "smart", "low", "medium", "high")
+# State properties that describe a climate device's current posture.
+CLIMATE_STATE_KEYS = (
+    "local_temperature",
+    "current_heating_setpoint",
+    "occupied_cooling_setpoint",
+    "min_temperature",
+    "max_temperature",
+    "system_mode",
+    "fan_mode",
+    "preset",
+    "pi_heating_demand",
+    "pi_cooling_demand",
+)
+
+
+def check_setpoint(value) -> float:
+    """Validate a heating/cooling setpoint in °C.
+
+    Accepts int or float; rejects anything outside
+    ``CLIMATE_SETPOINT_MIN..CLIMATE_SETPOINT_MAX`` (the thermostat's own
+    `min_temperature`/`max_temperature` bounds are enforced by z2m).
+    """
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"setpoint must be a number of °C, got {value!r}") from None
+    if not CLIMATE_SETPOINT_MIN <= v <= CLIMATE_SETPOINT_MAX:
+        raise ValueError(
+            f"setpoint must be between {CLIMATE_SETPOINT_MIN:g} and "
+            f"{CLIMATE_SETPOINT_MAX:g} °C, got {value!r}"
+        )
+    return v
+
+
+def check_system_mode(value) -> str:
+    """Validate a thermostat system mode against z2m's enum."""
+    m = str(value).strip().lower()
+    if m not in CLIMATE_SYSTEM_MODES:
+        raise ValueError(
+            f"system mode must be one of {', '.join(CLIMATE_SYSTEM_MODES)}, got {value!r}"
+        )
+    return m
+
+
+def check_fan_mode(value) -> str:
+    """Validate a fan mode against z2m's enum."""
+    m = str(value).strip().lower()
+    if m not in CLIMATE_FAN_MODES:
+        raise ValueError(f"fan mode must be one of {', '.join(CLIMATE_FAN_MODES)}, got {value!r}")
+    return m
+
+
+def check_preset(value) -> str:
+    """Validate a preset name.
+
+    Presets are device-specific (eco / comfort / away / boost ...), so
+    anything non-empty is accepted — z2m rejects unknown ones itself.
+    """
+    p = str(value).strip()
+    if not p:
+        raise ValueError("preset must be a non-empty name")
+    return p
+
+
+def climate_payload(
+    *,
+    setpoint=None,
+    system_mode=None,
+    fan_mode=None,
+    preset=None,
+    cooling: bool = False,
+) -> dict:
+    """Build and validate a climate command payload for ``<base>/<name>/set``.
+
+    Exactly one of ``setpoint`` (°C, published as ``current_heating_setpoint``
+    — or ``occupied_cooling_setpoint`` when ``cooling=True``), ``system_mode``,
+    ``fan_mode`` or ``preset`` must be given. Raises ``ValueError`` with a
+    user-facing message for anything invalid — the CLI calls this BEFORE
+    opening the MQTT connection.
+    """
+    given = [v is not None for v in (setpoint, system_mode, fan_mode, preset)]
+    if sum(given) > 1:
+        raise ValueError(
+            "climate commands take exactly one of setpoint, system_mode, fan_mode or preset"
+        )
+    payload: dict = {}
+    if setpoint is not None:
+        key = "occupied_cooling_setpoint" if cooling else "current_heating_setpoint"
+        payload[key] = check_setpoint(setpoint)
+    if system_mode is not None:
+        payload["system_mode"] = check_system_mode(system_mode)
+    if fan_mode is not None:
+        payload["fan_mode"] = check_fan_mode(fan_mode)
+    if preset is not None:
+        payload["preset"] = check_preset(preset)
+    if not payload:
+        raise ValueError("no climate property given (setpoint/system_mode/fan_mode/preset)")
+    return payload
+
+
+def set_climate(client: BridgeClient, friendly_name: str, payload: dict) -> dict:
+    """Publish a validated climate payload to ``<base>/<friendly_name>/set``.
+
+    Returns ``{"friendly_name", "topic", "published", "rc"}`` (same shape as
+    :func:`set_light`); the thermostat confirms by publishing state, which you
+    can read with ``device climate``.
+    """
+    if not friendly_name:
+        raise ValueError("friendly_name is required")
+    if not payload:
+        raise ValueError("payload must be a non-empty dict")
+    topic = f"{client.base_topic}/{friendly_name}/set"
+    rc = client.publish(topic, payload)
+    return {"friendly_name": friendly_name, "topic": topic, "published": payload, "rc": rc}
+
+
+def read_climate(client: BridgeClient, friendly_name: str, *, timeout: float = 3.0) -> dict:
+    """Return the climate-relevant slice of a device's retained state.
+
+    Reads ``<base>/<friendly_name>`` like :func:`read_state`, then keeps only
+    the thermostat properties (temperature, setpoints, modes, preset, demand)
+    listed in ``CLIMATE_STATE_KEYS``. An empty result means the device has no
+    climate surfaces — check ``device exposes <name>`` — or was never seen.
+    """
+    state = read_state(client, friendly_name, timeout=timeout)
+    return {k: v for k, v in state.items() if k in CLIMATE_STATE_KEYS}

@@ -20,14 +20,43 @@ This is exactly the CI gate; it must exit 0 before merge.
 
 | File | What it covers |
 |---|---|
-| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash**), groups, scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep + `update_all` fleet roll incl. `--downgrade` (v0.19.0) + OTA progress watching (v0.18.0)**: `extract_update` / `summarize_progress` / `watch_update_progress`), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
-| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement), v0.18.0 `ota progress` tests + workflow tests (`ota check --all` → progress watch, `ota schedule` → progress until completion), v0.19.0 `ota update --all` tests + workflow tests (check sweep → roll, timed-out flash → `ota progress` handoff) |
+| `test_core.py` | Every core module against fake clients: bridge (info/state/options/definitions/watch/**`raw_request` + `normalize_request_path` (v0.14.0)*/), devices (list/rename/remove/set/get/state/stale/exposes/endpoints/clusters/reportings/availability **+ `battery_sweep` network battery audit, `search_devices` inventory search, `identify` Identify-effect flash, **climate helpers (v0.21.0)**: `check_setpoint`/`check_system_mode`/`check_fan_mode`/`climate_payload`/`set_climate`/`read_climate`**), groups (**+ `set_group_climate` climate groupcast (v0.21.0)**), scenes, ota (check/update/**abort**/schedule/unschedule **+ `check_all` network firmware sweep + `update_all` fleet roll incl. `--downgrade` (v0.19.0) + OTA progress watching (v0.18.0)**: `extract_update` / `summarize_progress` / `watch_update_progress`), admin (**`network stats` aggregators**: `bridge_summary`/`summarize_inventory`/`availability_overview`/`battery_overview`/`linkquality_overview`/`network_stats` **+ mesh topology analysis (v0.17.0)**: `normalize_map_payload`/`analyze_network_map`/`network_topology`), attributes (raw ZCL read/write), bindings, install_code, extensions, converters, k8s backend, mqtt_client, project config |
+| `test_full_e2e.py` | CLI layer end-to-end via CliRunner: every command group happy path + key error paths, `--json` output shapes, workflow tests (e.g. `ota check --all` → `ota schedule`, `device find --capability` → `device identify`, `network stats` totals → `device availability-sweep` / `device battery` drill-down agreement, `bridge request` → `bridge info`, v0.14.0 payload-source tests for `bridge request`: `--data` / `-F` / `--data-file` / JSON / error abort / conflict rejection, v0.17.0 `network topology` tests + workflow tests (weak-link culprit → `device show`, map/topology node-set agreement), v0.18.0 `ota progress` tests + workflow tests (`ota check --all` → progress watch, `ota schedule` → progress until completion), v0.19.0 `ota update --all` tests + workflow tests (check sweep → roll, timed-out flash → `ota progress` handoff), v0.21.0 climate tests (`device setpoint/system-mode/fan-mode/preset/climate`, `group setpoint/system-mode/fan-mode/preset`: validate-before-connect aborts, unknown device/group aborts, `--json` shapes, help listings) + workflow tests (`device find --capability current_heating_setpoint` → setpoint, setpoint → `device climate` read-back, group system-mode → `group state` read-back) |
 | `test_cli_helpers.py` | CLI helper functions (`emit`, `_print_table`, `_parse_kv_fields`, …) |
 | `test_refine.py` | The v0.2.0 refine pass: bindings, generate-converter, configure-reporting, install codes, extensions, group options |
 | `test_coverage_boost.py` / `test_coverage_boost2.py` | Branch coverage for watch callbacks, malformed payloads, k8s backend |
 | `test_refine2.py` | Second refine pass: interactive REPL loop E2E (banner, exit/quit/help, command dispatch, unknown-command and exception handling, EOF/Ctrl-C, bare-invocation fallback), ReplSkin banner/prompt/session factory (incl. ImportError fallbacks), CLI argument error paths (invalid JSON, missing keys, clobber guard, unknown cluster/extension, MqttError propagation), core branches (log-level get/set, device disable/enable/last_seen, flatten edge cases, extension save validation, converter ls parsing, env overrides, BridgeClient payload coercion + missing-paho guard) |
 | `test_repl_skin.py` | REPL prompt/parsing helpers |
 | `test_b101_regression.py`, `test_b105_regression.py`, `test_security_regression.py` | Regression locks: no `time.time()` misuse, shell-safety, callback exceptions logged |
+
+## Latest run (refine pass 13 / v0.21.0, 2026-12-31)
+
+- **1432 passed, 0 failed** (58 new: 30 unit + 28 E2E/workflow)
+- Coverage: gate green (`--cov-fail-under=80`), 96.92% total
+- `ruff check` / `ruff format --check` / `bandit -ll`: clean
+- New in this run: **climate control** — the CLI already had validated
+  shortcuts for lights (v0.10.0) and covers (v0.15.0) but nothing for
+  thermostats, so TRVs, wall thermostats and AC units still needed
+  hand-written `device set` payloads. This release adds
+  `device setpoint <name> 21.5 [--cool]` (`current_heating_setpoint` /
+  `occupied_cooling_setpoint`), `device system-mode <name> MODE` and
+  `device fan-mode <name> MODE` (z2m enums, matched case-insensitively,
+  validated BEFORE any MQTT connection), `device preset <name> PRESET`
+  (device-specific names pass through; z2m rejects unknown ones) and
+  `device climate <name>` (the climate-relevant slice of the retained
+  state: local temperature, setpoints and bounds, modes, preset, PI
+  demand). The `group` twins (`group setpoint/system-mode/fan-mode/preset`)
+  drive a room in one Zigbee groupcast with the same retained-inventory
+  group-vs-device guard as the lighting and cover groupcasts. Core:
+  `CLIMATE_SYSTEM_MODES`/`CLIMATE_FAN_MODES`/`CLIMATE_STATE_KEYS`
+  constants plus `check_setpoint`, `check_system_mode`, `check_fan_mode`,
+  `check_preset`, `climate_payload`, `set_climate`, `read_climate` in
+  `core/devices.py` and `set_group_climate` in `core/groups.py` — all
+  client-free or fake-transport tested. New tests: `test_core.py` —
+  `TestClimateChecks`, `TestClimatePayload`, `TestSetClimate`,
+  `TestReadClimate`, `TestGroupSetClimate`; `test_full_e2e.py` —
+  `TestClimateCommands`, `TestGroupClimateCommands`,
+  `TestClimateWorkflows`.
 
 ## Latest run (refine pass 12 / v0.19.0, 2026-12-21)
 

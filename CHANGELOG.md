@@ -2,6 +2,76 @@
 
 All notable changes to this project are documented here.
 
+## [0.21.0] — 2026-12-31
+
+- **Climate control (`device setpoint` / `system-mode` / `fan-mode` /
+  `preset` / `climate` + the `group` groupcast twins)**: the CLI already
+  had validated shortcuts for lights (v0.10.0) and covers (v0.15.0), but
+  thermostats — the third big z2m device class with a dedicated set topic —
+  were stuck behind hand-written `device set` payloads. This release adds
+  the missing convenience layer for TRVs, wall thermostats and AC units.
+  - `device setpoint <name> 21.5` publishes
+    `{"current_heating_setpoint": 21.5}` to `<base>/<name>/set`;
+    `--cool` flips the key to `occupied_cooling_setpoint`. Setpoints are
+    sanity-checked (-50..100 °C) BEFORE any MQTT connection; the
+    thermostat's own `min_temperature` / `max_temperature` bounds are
+    then enforced by z2m.
+  - `device system-mode <name> MODE` and `device fan-mode <name> MODE`
+    match case-insensitively against z2m's enums (`system_mode`: `off`,
+    `auto`, `heat`, `cool`, `dry`, `fan`, `sleep`, `emergency_heating`,
+    `precooling`, `fan_only`, `heating`, `cooling`; `fan_mode`: `off`,
+    `on`, `auto`, `smart`, `low`, `medium`, `high`) and abort before
+    connecting on anything else.
+  - `device preset <name> PRESET` activates a device-specific preset
+    (eco / comfort / away / boost / ...) — names pass through, since
+    presets vary per thermostat and z2m rejects unknown ones itself.
+  - `device climate <name>` is the read-back: a one-shot slice of the
+    retained state topic that keeps only the climate properties — local
+    temperature, both setpoints plus min/max bounds, system/fan mode,
+    preset and PI heating/cooling demand — and drops the rest, so a
+    command/confirm round trip stays one command. Text mode prints a
+    hint when nothing climate-shaped is retained (no exposed surfaces or
+    never-seen device); `--json` returns the filtered dict.
+  - The `group` twins — `group setpoint / system-mode / fan-mode /
+    preset` — drive a whole room of thermostats in ONE Zigbee groupcast,
+    with the same retained-`bridge/groups`-inventory guard the lighting
+    (v0.10.0) and cover (v0.15.0) groupcasts use: the group is resolved
+    first, so a mistyped or device-named target aborts without
+    publishing. Like covers, climate set commands have no
+    `bridge/response` — confirm with `device climate` / `group state`.
+  - Why it matters: the full weekly ritual for a heated home is now
+    one-liners — `group setpoint 'upstairs-trvs' 20`, `device preset
+    'Lounge TRV' eco`, `device system-mode 'Guest TRV' off` — instead of
+    `device set` with exact camelCase keys, and JSON scripts get the same
+    validate-first abort guarantees the lighting/cover shortcuts have.
+- Core functions: `core/devices.py` gains `CLIMATE_SETPOINT_MIN/MAX`,
+  `CLIMATE_SYSTEM_MODES`, `CLIMATE_FAN_MODES` and `CLIMATE_STATE_KEYS`
+  constants plus the validators and helpers `check_setpoint`,
+  `check_system_mode`, `check_fan_mode`, `check_preset`,
+  `climate_payload` (single-property payloads, `ValueError` before any
+  connection), `set_climate` and `read_climate` (client-free filter over
+  `read_state`); `core/groups.py` gains `set_group_climate` mirroring
+  `set_group_cover`. Existing light/cover behavior is untouched.
+- 58 new tests (30 unit + 28 E2E/workflow); total suite 1432 passed,
+  coverage 96.92% (gate green). New tests: `test_core.py` —
+  `TestClimateChecks`, `TestClimatePayload`, `TestSetClimate`,
+  `TestReadClimate`, `TestGroupSetClimate` (enum/rounding/range
+  validation, cooling-key selection, empty/blank rejections, wire-shape
+  publishes, climate-slice filtering, groupcast + unknown-group aborts);
+  `test_full_e2e.py` — `TestClimateCommands` (per-command happy paths,
+  `--cool`, validate-before-connect aborts, IEEE resolution,
+  unknown-device abort, `--json` shapes, climate read-back + hint, help
+  listings), `TestGroupClimateCommands` (all four groupcasts, numeric-id
+  resolution, unknown-group abort, JSON with group id) and
+  `TestClimateWorkflows` (`device find --capability
+  current_heating_setpoint` → setpoint, setpoint → `device climate`
+  read-back, group system-mode → `group state` read-back).
+- Documentation updated: README.md (command table, quick examples, new
+  "Climate control: what to know" section), the package README, both
+  SKILL.md copies (description, use-cases, command table, climate rules
+  paragraph, thermostat workflow), CLAUDE.md (core module map) and
+  TEST.md (test tables + latest run).
+
 ## [0.20.0] — 2026-12-24
 
 - **`--version` on the top-level CLI**: `cli-anything-zigbee2mqtt --version`

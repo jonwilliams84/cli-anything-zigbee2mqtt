@@ -5864,3 +5864,193 @@ class TestWatchUpdateProgress:
         rows = ota_core.watch_update_progress(client, "lamp", duration=0.1)
         if len(rows) != 1:
             raise AssertionError(f"expected only the valid sample, got {rows!r}")
+
+
+# ── climate (thermostat) convenience layer (v0.21.0 refine) ──────────────────
+
+
+class TestClimateChecks:
+    def test_setpoint_valid(self):
+        assert devices_core.check_setpoint(21) == 21.0
+        assert devices_core.check_setpoint("21.5") == 21.5
+        assert devices_core.check_setpoint(-10) == -10.0
+
+    def test_setpoint_out_of_range(self):
+        with pytest.raises(ValueError, match="between"):
+            devices_core.check_setpoint(101)
+        with pytest.raises(ValueError, match="between"):
+            devices_core.check_setpoint(-51)
+
+    def test_setpoint_non_numeric(self):
+        with pytest.raises(ValueError, match="number"):
+            devices_core.check_setpoint("warm")
+
+    def test_system_mode_valid_case_insensitive(self):
+        assert devices_core.check_system_mode("HEAT") == "heat"
+        assert devices_core.check_system_mode(" Fan_Only ") == "fan_only"
+        for m in devices_core.CLIMATE_SYSTEM_MODES:
+            assert devices_core.check_system_mode(m) == m
+
+    def test_system_mode_invalid(self):
+        with pytest.raises(ValueError, match="system mode must be one of"):
+            devices_core.check_system_mode("warp")
+
+    def test_fan_mode_valid_case_insensitive(self):
+        assert devices_core.check_fan_mode("Auto") == "auto"
+        for m in devices_core.CLIMATE_FAN_MODES:
+            assert devices_core.check_fan_mode(m) == m
+
+    def test_fan_mode_invalid(self):
+        with pytest.raises(ValueError, match="fan mode must be one of"):
+            devices_core.check_fan_mode("tornado")
+
+    def test_preset_valid(self):
+        assert devices_core.check_preset(" eco ") == "eco"
+        assert devices_core.check_preset("away") == "away"
+
+    def test_preset_blank_rejected(self):
+        with pytest.raises(ValueError, match="non-empty"):
+            devices_core.check_preset("   ")
+
+
+class TestClimatePayload:
+    def test_setpoint_defaults_to_heating_key(self):
+        assert devices_core.climate_payload(setpoint=21) == {"current_heating_setpoint": 21.0}
+
+    def test_cooling_selects_cooling_key(self):
+        assert devices_core.climate_payload(setpoint="24", cooling=True) == {
+            "occupied_cooling_setpoint": 24.0
+        }
+
+    def test_system_mode_payload(self):
+        assert devices_core.climate_payload(system_mode="Heat") == {"system_mode": "heat"}
+
+    def test_fan_mode_payload(self):
+        assert devices_core.climate_payload(fan_mode="Low") == {"fan_mode": "low"}
+
+    def test_preset_payload(self):
+        assert devices_core.climate_payload(preset="eco") == {"preset": "eco"}
+
+    def test_multiple_properties_rejected(self):
+        with pytest.raises(ValueError, match="exactly one"):
+            devices_core.climate_payload(setpoint=21, system_mode="heat")
+
+    def test_empty_payload_raises(self):
+        with pytest.raises(ValueError, match="no climate property"):
+            devices_core.climate_payload()
+
+    def test_invalid_setpoint_rejected(self):
+        with pytest.raises(ValueError):
+            devices_core.climate_payload(setpoint=999)
+
+
+class TestSetClimate:
+    def test_publishes_to_set_topic(self):
+        c = _PublishOnlyClient()
+        result = devices_core.set_climate(c, "Lounge TRV", {"current_heating_setpoint": 21.0})
+        assert result["topic"] == "zigbee2mqtt/Lounge TRV/set"
+        assert result["published"] == {"current_heating_setpoint": 21.0}
+        assert result["friendly_name"] == "Lounge TRV"
+        assert result["rc"] == 0
+        assert c.published == [("zigbee2mqtt/Lounge TRV/set", {"current_heating_setpoint": 21.0})]
+
+    def test_full_payload_reaches_wire_intact(self):
+        c = _PublishOnlyClient()
+        # multi-key payloads pass through unvalidated — climate_payload builds
+        # single-property ones by design
+        devices_core.set_climate(c, "AC", {"system_mode": "auto", "fan_mode": "auto"})
+        assert c.published == [("zigbee2mqtt/AC/set", {"system_mode": "auto", "fan_mode": "auto"})]
+
+    def test_empty_name_raises(self):
+        with pytest.raises(ValueError, match="friendly_name is required"):
+            devices_core.set_climate(_PublishOnlyClient(), "", {"system_mode": "heat"})
+
+    def test_empty_payload_raises(self):
+        with pytest.raises(ValueError, match="non-empty dict"):
+            devices_core.set_climate(_PublishOnlyClient(), "AC", {})
+
+
+class TestReadClimate:
+    def test_keeps_only_climate_keys(self):
+        c = RecordingClient()
+        c.set_retained(
+            "zigbee2mqtt/Lounge TRV",
+            json.dumps(
+                {
+                    "local_temperature": 19.5,
+                    "current_heating_setpoint": 21,
+                    "system_mode": "heat",
+                    "linkquality": 42,
+                    "battery": 3.1,
+                }
+            ),
+        )
+        out = devices_core.read_climate(c, "Lounge TRV")
+        assert out == {
+            "local_temperature": 19.5,
+            "current_heating_setpoint": 21,
+            "system_mode": "heat",
+        }
+
+    def test_empty_state_returns_empty(self):
+        c = RecordingClient()
+        assert devices_core.read_climate(c, "Lounge TRV") == {}
+
+    def test_state_without_climate_surfaces_returns_empty(self):
+        c = RecordingClient()
+        c.set_retained("zigbee2mqtt/Lamp", json.dumps({"state": "ON", "brightness": 100}))
+        assert devices_core.read_climate(c, "Lamp") == {}
+
+    def test_non_climate_keys_filtered(self):
+        c = RecordingClient()
+        c.set_retained("zigbee2mqtt/AC", json.dumps({"fan_mode": "high", "seq": 7}))
+        assert devices_core.read_climate(c, "AC") == {"fan_mode": "high"}
+
+
+class TestGroupSetClimate:
+    def test_publishes_groupcast_to_group_set_topic(self):
+        from cli_anything.zigbee2mqtt.core import groups as groups_core
+
+        c = RecordingClient()
+        c.set_retained("zigbee2mqtt/bridge/groups", GROUP_INVENTORY)
+        result = groups_core.set_group_climate(
+            c, "kitchen-lights", {"current_heating_setpoint": 20.0}
+        )
+        assert result["topic"] == "zigbee2mqtt/kitchen-lights/set"
+        assert result["published"] == {"current_heating_setpoint": 20.0}
+        assert result["friendly_name"] == "kitchen-lights"
+        assert result["id"] == 1
+        assert result["rc"] == 0
+
+    def test_numeric_group_id_resolves_to_friendly_name(self):
+        from cli_anything.zigbee2mqtt.core import groups as groups_core
+
+        c = RecordingClient()
+        c.set_retained("zigbee2mqtt/bridge/groups", GROUP_INVENTORY)
+        result = groups_core.set_group_climate(c, 2, {"system_mode": "heat"})
+        assert result["topic"] == "zigbee2mqtt/Hallway/set"
+        assert result["friendly_name"] == "Hallway"
+
+    def test_unknown_group_aborts_before_publish(self):
+        from cli_anything.zigbee2mqtt.core import groups as groups_core
+
+        c = RecordingClient()
+        c.set_retained("zigbee2mqtt/bridge/groups", GROUP_INVENTORY)
+        with pytest.raises(ValueError, match="no group matching 'ghost'"):
+            groups_core.set_group_climate(c, "ghost", {"system_mode": "heat"})
+        assert c.published == []
+
+    def test_no_retained_inventory_aborts(self):
+        from cli_anything.zigbee2mqtt.core import groups as groups_core
+
+        c = RecordingClient()
+        with pytest.raises(ValueError, match="no group matching"):
+            groups_core.set_group_climate(c, "kitchen", {"system_mode": "heat"})
+        assert c.published == []
+
+    def test_empty_payload_raises(self):
+        from cli_anything.zigbee2mqtt.core import groups as groups_core
+
+        c = RecordingClient()
+        with pytest.raises(ValueError, match="non-empty dict"):
+            groups_core.set_group_climate(c, "kitchen-lights", {})
