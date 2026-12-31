@@ -883,6 +883,128 @@ def device_tilt(ctx, ident, pct):
     _light_emit(ctx, ident, payload)
 
 
+# ── climate (thermostat) convenience commands (v0.21.0) ──────────────────
+
+
+def _climate_emit(ctx: click.Context, ident: str, payload: dict) -> None:
+    """Resolve an ident (friendly name or IEEE) and publish a climate payload.
+
+    Shared by the thermostat convenience commands; aborts with exit 1 when the
+    device is unknown instead of publishing to a nonexistent topic.
+    """
+    with make_client(ctx) as c:
+        dev = devices_core.show(c, ident)
+        if not dev:
+            _abort(f"no device matching {ident!r}")
+            return
+        emit(ctx, devices_core.set_climate(c, dev.get("friendly_name") or ident, payload))
+
+
+@device.command("setpoint")
+@click.argument("ident")
+@click.argument("celsius", type=float)
+@click.option(
+    "--cool",
+    is_flag=True,
+    default=False,
+    help="Set the cooling setpoint (occupied_cooling_setpoint) instead of heating.",
+)
+@click.pass_context
+def device_setpoint(ctx, ident, celsius, cool):
+    """Set a thermostat's setpoint in °C.
+
+    Publishes {"current_heating_setpoint": C} (or occupied_cooling_setpoint
+    with --cool) to <base>/<name>/set. The thermostat's own min/max bounds are
+    enforced by z2m; check them with `device climate IDENT`.
+    """
+    try:
+        payload = devices_core.climate_payload(setpoint=celsius, cooling=cool)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _climate_emit(ctx, ident, payload)
+
+
+@device.command("system-mode")
+@click.argument("ident")
+@click.argument("mode")
+@click.pass_context
+def device_system_mode(ctx, ident, mode):
+    """Set a thermostat's system mode (off/auto/heat/cool/dry/fan/sleep/...).
+
+    MODE is matched case-insensitively against z2m's system_mode enum — check
+    which modes your thermostat exposes with `device exposes IDENT`.
+    """
+    try:
+        payload = devices_core.climate_payload(system_mode=mode)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _climate_emit(ctx, ident, payload)
+
+
+@device.command("fan-mode")
+@click.argument("ident")
+@click.argument("mode")
+@click.pass_context
+def device_fan_mode(ctx, ident, mode):
+    """Set a thermostat/fan device's fan mode (off/on/auto/low/medium/high/smart).
+
+    MODE is matched case-insensitively against z2m's fan_mode enum.
+    """
+    try:
+        payload = devices_core.climate_payload(fan_mode=mode)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _climate_emit(ctx, ident, payload)
+
+
+@device.command("preset")
+@click.argument("ident")
+@click.argument("name")
+@click.pass_context
+def device_preset(ctx, ident, name):
+    """Activate one of a thermostat's presets (eco/comfort/away/boost/...).
+
+    Presets are device-specific and pass through unvalidated — check the list
+    with `device exposes IDENT`; z2m rejects unknown preset names itself.
+    """
+    try:
+        payload = devices_core.climate_payload(preset=name)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _climate_emit(ctx, ident, payload)
+
+
+@device.command("climate")
+@click.argument("friendly_name")
+@click.option(
+    "--timeout",
+    default=3.0,
+    type=float,
+    help="Seconds to wait for the retained payload (default 3)",
+)
+@click.pass_context
+def device_climate(ctx, friendly_name, timeout):
+    """Read a thermostat's climate state (temperature, setpoints, modes).
+
+    One-shot read of the climate-relevant slice of the retained state topic —
+    local temperature, heating/cooling setpoints and bounds, system/fan mode,
+    preset and PI demand. Empty output means the device exposes no climate
+    surfaces (check `device exposes IDENT`) or was never seen.
+    """
+    with make_client(ctx) as c:
+        data = devices_core.read_climate(c, friendly_name, timeout=timeout)
+        emit(ctx, data)
+        if not data and not ctx.obj.get("as_json"):
+            click.echo(
+                "no climate surfaces found in the retained state — check "
+                "`device exposes` for the device, or its last-seen time"
+            )
+
+
 @device.command("ieee")
 @click.pass_context
 @click.argument("ident")
@@ -1881,6 +2003,85 @@ def group_tilt(ctx, group_name, pct):
         _abort(str(exc))
         return
     _group_cover_emit(ctx, group_name, payload)
+
+
+# ── climate groupcast convenience commands (v0.21.0) ─────────────────────
+
+
+def _group_climate_emit(ctx: click.Context, group_name: str, payload: dict) -> None:
+    """Resolve a group and single-groupcast a climate payload (mirrors covers)."""
+    with make_client(ctx) as c:
+        try:
+            emit(ctx, groups_core.set_group_climate(c, group_name, payload))
+        except ValueError as exc:
+            _abort(str(exc))
+
+
+@group.command("setpoint")
+@click.argument("group_name")
+@click.argument("celsius", type=float)
+@click.option(
+    "--cool",
+    is_flag=True,
+    default=False,
+    help="Set the cooling setpoint (occupied_cooling_setpoint) instead of heating.",
+)
+@click.pass_context
+def group_setpoint(ctx, group_name, celsius, cool):
+    """Set every thermostat's setpoint in GROUP_NAME with one groupcast (°C).
+
+    Publishes {"current_heating_setpoint": C} (or occupied_cooling_setpoint
+    with --cool) to <base>/<group>/set. An unknown group aborts before any
+    publish.
+    """
+    try:
+        payload = devices_core.climate_payload(setpoint=celsius, cooling=cool)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _group_climate_emit(ctx, group_name, payload)
+
+
+@group.command("system-mode")
+@click.argument("group_name")
+@click.argument("mode")
+@click.pass_context
+def group_system_mode(ctx, group_name, mode):
+    """Set every thermostat's system mode in GROUP_NAME (off/auto/heat/cool/...)."""
+    try:
+        payload = devices_core.climate_payload(system_mode=mode)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _group_climate_emit(ctx, group_name, payload)
+
+
+@group.command("fan-mode")
+@click.argument("group_name")
+@click.argument("mode")
+@click.pass_context
+def group_fan_mode(ctx, group_name, mode):
+    """Set every thermostat/fan's fan mode in GROUP_NAME (off/on/auto/low/...)."""
+    try:
+        payload = devices_core.climate_payload(fan_mode=mode)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _group_climate_emit(ctx, group_name, payload)
+
+
+@group.command("preset")
+@click.argument("group_name")
+@click.argument("name")
+@click.pass_context
+def group_preset(ctx, group_name, name):
+    """Activate a preset on every thermostat in GROUP_NAME (eco/comfort/...)."""
+    try:
+        payload = devices_core.climate_payload(preset=name)
+    except ValueError as exc:
+        _abort(str(exc))
+        return
+    _group_climate_emit(ctx, group_name, payload)
 
 
 # ──────────────────────────────────────────────────────── scenes

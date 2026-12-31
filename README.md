@@ -41,8 +41,8 @@ overrides also work: `CLI_Z2M_MQTT_HOST`, `CLI_Z2M_BASE_TOPIC`, etc.
 | Group | Examples |
 |---|---|
 | `bridge` | `info / state / status / restart / health / options-get / options-set / definitions / log-level / watch-events / watch-logging` — plus `request PATH` (v0.14.0), the escape hatch that sends *any* bridge request (documented or future z2m API, extension-registered endpoints) with full request/response correlation |
-| `device` | `list / find / show / rename / remove / configure / interview / options / set / get / watch / state / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen` — `open / close / stop / position / tilt` are the cover shortcuts (v0.15.0) |
-| `group` | `list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt` — the first six after `state` are lighting groupcasts (v0.10.0), the last five cover groupcasts (v0.15.0) |
+| `device` | `list / find / show / rename / remove / configure / interview / options / set / get / watch / state / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / setpoint / system-mode / fan-mode / preset / climate / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen` — `open / close / stop / position / tilt` are the cover shortcuts (v0.15.0), `setpoint / system-mode / fan-mode / preset / climate` are the thermostat shortcuts (v0.21.0) |
+| `group` | `list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / setpoint / system-mode / fan-mode / preset` — the first six after `state` are lighting groupcasts (v0.10.0), the next five cover groupcasts (v0.15.0), the last four climate groupcasts (v0.21.0) |
 | `scene` | `list / store / recall / add / rename / remove / remove-all` — Zigbee scenes on a device or group |
 | `ota` | `check [name \| --all] / update [name \| --all] / abort / schedule / unschedule / progress` — `check --all` sweeps the whole network for pending firmware; `update --all` (v0.19.0) rolls every pending device in series; `--downgrade` works on `check` / `update` / `schedule` for firmware rollback, `abort` stops a running transfer, `progress` (v0.18.0) streams the running (or scheduled) update live |
 | `network` | `permit-join on/off / map / topology / touchlink-* / coordinator-check / backup / stats / watch-join / await-join` — `stats` is the one-shot fleet health summary (v0.12.0); `topology` (v0.17.0) analyzes the mesh for weak links and isolated nodes; `watch-join` / `await-join` (v0.16.0) answer "did my new device join?" |
@@ -95,6 +95,15 @@ cli-anything-zigbee2mqtt --json device position 'Lounge Blinds' 50   # 0 = close
 cli-anything-zigbee2mqtt device tilt 'Lounge Blinds' 30
 cli-anything-zigbee2mqtt device stop 'Lounge Blinds'                 # halt a moving cover
 cli-anything-zigbee2mqtt --json group close 'dining-shades'          # one room groupcast
+
+# Thermostat shortcuts (TRVs / wall thermostats / AC units)
+cli-anything-zigbee2mqtt device setpoint 'Lounge TRV' 21.5            # heating setpoint (°C)
+cli-anything-zigbee2mqtt device setpoint 'Lounge TRV' 24 --cool      # cooling setpoint instead
+cli-anything-zigbee2mqtt device system-mode 'Lounge TRV' heat         # off/auto/heat/cool/...
+cli-anything-zigbee2mqtt device fan-mode 'AC Unit' auto               # off/on/auto/low/.../smart
+cli-anything-zigbee2mqtt device preset 'Lounge TRV' eco               # device-specific presets
+cli-anything-zigbee2mqtt --json device climate 'Lounge TRV'           # climate state read-back
+cli-anything-zigbee2mqtt --json group setpoint 'upstairs-trvs' 20     # one room groupcast
 
 # OTA
 cli-anything-zigbee2mqtt ota check 'Radiator - Master Bedroom'
@@ -258,6 +267,31 @@ lighting groupcasts: the group is resolved against the retained
 `bridge/groups` inventory first, so `group open` to a mistyped or device-named
 target aborts instead of publishing. Cover set commands have no
 `bridge/response` — confirm with `device state <name>` / `group state <GROUP>`.
+
+### Climate control: what to know (v0.21.0)
+
+`device setpoint / system-mode / fan-mode / preset / climate` mirror the
+lighting and cover shortcuts for thermostats — TRVs, wall thermostats, AC
+units — which publish on the same `<base>/<name>/set` command topic:
+`setpoint <name> 21.5` writes `{"current_heating_setpoint": 21.5}` and
+`setpoint <name> 24 --cool` writes the `occupied_cooling_setpoint` key;
+`system-mode` accepts z2m's system_mode enum case-insensitively (`off`,
+`auto`, `heat`, `cool`, `dry`, `fan`, `sleep`, `emergency_heating`,
+`precooling`, `fan_only`, plus the `heating`/`cooling` action modes);
+`fan-mode` accepts the fan_mode enum (`off`, `on`, `auto`, `smart`, `low`,
+`medium`, `high`). Presets are device-specific (eco / comfort / away /
+boost / ...), so `preset <name> <PRESET>` passes the name through and lets
+z2m reject unknown ones. Setpoints are sanity-checked to -50..100 °C before
+any MQTT connection; the thermostat's own `min_temperature` /
+`max_temperature` bounds are then enforced by z2m — read them back with
+`device climate <name>`, a one-shot slice of the retained state that keeps
+only the climate properties (local temperature, setpoints and bounds,
+modes, preset, PI demand) and drops the rest. The `group` twins
+(`group setpoint / system-mode / fan-mode / preset`) drive a whole room of
+thermostats in ONE Zigbee groupcast with the same retained-inventory guard
+the lighting and cover groupcasts use, and read back via
+`group state <GROUP>`. Like covers, climate set commands have no
+`bridge/response` — confirm with `device climate` / `group state`.
 
 ### Exposes, availability and raw ZCL: what to know
 

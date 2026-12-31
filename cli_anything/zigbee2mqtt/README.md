@@ -101,6 +101,12 @@ cli-anything-zigbee2mqtt --json device position 'Lounge Blinds' 50
 cli-anything-zigbee2mqtt device tilt 'Lounge Blinds' 30
 cli-anything-zigbee2mqtt --json group close 'dining-shades'   # one room groupcast
 
+# Thermostat shortcuts (v0.21.0 — setpoints, modes, presets + climate read-back)
+cli-anything-zigbee2mqtt device setpoint 'Lounge TRV' 21.5
+cli-anything-zigbee2mqtt device system-mode 'Lounge TRV' heat
+cli-anything-zigbee2mqtt --json device climate 'Lounge TRV'   # climate slice of retained state
+cli-anything-zigbee2mqtt --json group setpoint 'upstairs-trvs' 20
+
 # External converter file management (uses kubectl)
 cli-anything-zigbee2mqtt converter list
 cli-anything-zigbee2mqtt converter add my-override.js ./my-override.js
@@ -112,8 +118,8 @@ cli-anything-zigbee2mqtt converter remove my-override.js
 | Group | Purpose |
 |---|---|
 | `bridge` | info / state / status / restart / health / options-get / options-set / definitions / log-level / watch-events / watch-logging — plus `request PATH` (v0.14.0): send any bridge request/response endpoint (future z2m API or extension-registered) with full transaction correlation |
-| `device` | list / find / show / rename / remove / configure / interview / options / set / get / state / watch / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen |
-| `group` | list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt |
+| `device` | list / find / show / rename / remove / configure / interview / options / set / get / state / watch / stale / battery / identify / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / setpoint / system-mode / fan-mode / preset / climate / exposes / endpoints / clusters / reportings / availability / availability-sweep / read / write / generate-converter / configure-reporting / bind / unbind / bindings / disable / enable / last-seen |
+| `group` | list / members / add / remove / rename / add-member / remove-member / remove-all / options / set / get / state / on / off / toggle / brightness / color / color-temp / open / close / stop / position / tilt / setpoint / system-mode / fan-mode / preset |
 | `scene` | list / store / recall / add / rename / remove / remove-all (Zigbee scenes on a device or group) |
 | `ota` | check / update / schedule / unschedule / progress (`check --all` sweeps the network; `update --all` (v0.19.0) flashes every pending device in series with per-device outcomes; `progress` (v0.18.0) streams a running or scheduled update live from the device state topic) |
 | `network` | permit-join / map / topology / touchlink-* / coordinator-check / backup / stats — plus `watch-join` / `await-join` (v0.16.0): stream or block for the join events of the pairing workflow; `topology` (v0.17.0): weak links, isolated nodes and mesh depth from a fresh networkmap |
@@ -134,9 +140,11 @@ cli_anything/zigbee2mqtt/
 │   │                       # + raw_request / normalize_request_path (v0.14.0 escape hatch)
 │   ├── devices.py          # list/show/rename/remove/configure/interview/set/get
 │   │                       # + exposes / endpoints / clusters / reportings introspection
+│   │                       # + lighting / cover / climate payload helpers + set_*
 │   ├── groups.py           # group CRUD + membership + groupcast set/get/state
 │   │                       # + find_group / set_group_light (lighting groupcast)
 │   │                       # + set_group_cover (cover groupcast)
+│   │                       # + set_group_climate (thermostat groupcast)
 │   ├── scenes.py           # scene store/recall/add/remove/rename + list
 │   ├── ota.py              # OTA check / update / schedule / unschedule
 │   │                       # + check_all (whole-network firmware sweep)
